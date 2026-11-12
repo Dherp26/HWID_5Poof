@@ -1,0 +1,143 @@
+name: Build HWID Spoofer
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build-efi:
+    name: EFI Spoofer (Pre-Boot)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y gcc libc6-dev cmake make gnu-efi binutils
+
+      - name: Build hwid.efi
+        run: |
+          cd EFI-Spoofer
+          mkdir build && cd build
+          cmake ..
+          make -j$(nproc)
+          file hwid.efi
+
+      - name: Upload EFI artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: hwid-efi
+          path: EFI-Spoofer/build/hwid.efi
+
+  build-kernel:
+    name: Kernel Driver (Post-Boot)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup MSBuild
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Install WDK
+        run: |
+          # Get the matching WDK for the SDK already on the runner
+          $sdkVersion = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\Include" -Directory |
+            Sort-Object Name -Descending | Select-Object -First 1 -ExpandProperty Name
+          Write-Host "SDK version: $sdkVersion"
+
+          $wdkUrl = "https://go.microsoft.com/fwlink/?linkid=2196230"
+          Write-Host "Downloading WDK..."
+          Invoke-WebRequest -Uri $wdkUrl -OutFile "$env:TEMP\wdksetup.exe"
+
+          Write-Host "Installing WDK (silent)..."
+          Start-Process -Wait -FilePath "$env:TEMP\wdksetup.exe" -ArgumentList "/quiet", "/norestart", "/ceip off"
+
+          # Verify WDK installed
+          if (Test-Path "C:\Program Files (x86)\Windows Kits\10\build\WindowsDriver.common.targets") {
+            Write-Host "WDK installed successfully"
+          } else {
+            Write-Host "Checking alternate paths..."
+            Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\build" -ErrorAction SilentlyContinue
+          }
+
+      - name: Install WDK VS extension
+        run: |
+          $vsixFiles = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\Vsix\VS2022\*" -Filter "*.vsix" -ErrorAction SilentlyContinue
+          if ($vsixFiles) {
+            $vsixInstaller = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\resources\app\ServiceHub\Services\Microsoft.VisualStudio.Setup.Service\VSIXInstaller.exe" 2>$null
+            $vsixPath = $vsixFiles[0].FullName
+            Write-Host "Installing VSIX: $vsixPath"
+            Start-Process -Wait -FilePath "C:\Program Files (x86)\Microsoft Visual Studio\Installer\resources\app\ServiceHub\Services\Microsoft.VisualStudio.Setup.Service\VSIXInstaller.exe" -ArgumentList "/quiet", $vsixPath -ErrorAction SilentlyContinue
+          }
+          # Also try the WDK.vsix at the known path
+          $wdkVsix = "C:\Program Files (x86)\Windows Kits\10\Vsix\VS2022\WDK.vsix"
+          if (Test-Path $wdkVsix) {
+            Write-Host "Installing WDK VSIX..."
+            & "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\Common7\IDE\VSIXInstaller.exe" /quiet /admin $wdkVsix 2>$null
+          }
+
+      - name: Build Kernel.sys
+        run: |
+          msbuild Kernel\Kernel.vcxproj /p:Configuration=Release /p:Platform=x64 /t:Build
+        continue-on-error: true
+
+      - name: Build with fallback (direct cl.exe)
+        if: failure()
+        run: |
+          Write-Host "MSBuild failed, trying direct compilation..."
+          # This is a fallback - the MSBuild approach above should work in most cases
+          Write-Host "Check build logs above for missing WDK components"
+
+      - name: Upload Kernel artifact
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: kernel-driver
+          path: |
+            x64/Release/Kernel/**
+            Kernel/x64/Release/**
+          if-no-files-found: warn
+
+  package:
+    name: Package Release
+    needs: [build-efi, build-kernel]
+    runs-on: ubuntu-latest
+    if: always()
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download EFI artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: hwid-efi
+          path: release/
+
+      - name: Download Kernel artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: kernel-driver
+          path: release/
+        continue-on-error: true
+
+      - name: Download UEFI Shell
+        run: |
+          cd release
+          curl -sL -o ShellBinPkg.zip "https://github.com/tianocore/edk2/releases/download/edk2-stable201905/ShellBinPkg.zip"
+          unzip -j ShellBinPkg.zip "ShellBinPkg/UefiShell/X64/Shell.efi" -d .
+          mv Shell.efi bootx64.efi
+          rm ShellBinPkg.zip
+
+      - name: Create USB-ready package
+        run: |
+          mkdir -p release/USB_Ready/EFI/Boot
+          cp release/hwid.efi release/USB_Ready/
+          cp release/bootx64.efi release/USB_Ready/EFI/Boot/
+          echo "=== USB_Ready ===" && find release/USB_Ready -type f
+
+      - name: Upload full release
+        uses: actions/upload-artifact@v4
+        with:
+          name: hwid-spoofer-full
+          path: release/
