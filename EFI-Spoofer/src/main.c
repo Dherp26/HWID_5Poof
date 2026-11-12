@@ -5,6 +5,7 @@
 #include "nic.h"
 #include "disk.h"
 #include "efivar.h"
+#include "tpm.h"
 
 EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
 {
@@ -12,8 +13,8 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
 
     Print(L"\n");
     Print(L"  ╔══════════════════════════════════════╗\n");
-    Print(L"  ║     EFI HWID Spoofer v3.0            ║\n");
-    Print(L"  ║     Pre-boot Full HWID Randomizer     ║\n");
+    Print(L"  ║     EFI HWID Spoofer v4.0            ║\n");
+    Print(L"  ║     Pre-boot Full HWID + TPM Spoof    ║\n");
     Print(L"  ╚══════════════════════════════════════╝\n");
     Print(L"\n");
 
@@ -46,6 +47,9 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
     Print(L"\n══════ Phase 4: EFI Variables ══════\n");
     SpoofEfiVariables(&rng);
 
+    Print(L"\n══════ Phase 5: TPM Identity ══════\n");
+    SpoofTpm(&rng);
+
     Print(L"\n");
     Print(L"  ╔══════════════════════════════════════╗\n");
     Print(L"  ║          SPOOF COMPLETE               ║\n");
@@ -55,6 +59,7 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
     Print(L"  ║  NIC    : Attempted                   ║\n");
     Print(L"  ║  Disk   : Best-effort (use KDriver)   ║\n");
     Print(L"  ║  EFI Var: Attempted                   ║\n");
+    Print(L"  ║  TPM    : Hooked (if present)          ║\n");
     Print(L"  ╠══════════════════════════════════════╣\n");
     Print(L"  ║  Type 'exit' to boot Windows          ║\n");
     Print(L"  ╚══════════════════════════════════════╝\n");

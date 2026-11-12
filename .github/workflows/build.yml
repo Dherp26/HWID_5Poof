@@ -33,7 +33,7 @@ jobs:
 
   build-kernel:
     name: Kernel Driver (Post-Boot)
-    runs-on: windows-latest
+    runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
 
@@ -42,62 +42,53 @@ jobs:
 
       - name: Install WDK
         run: |
-          # Get the matching WDK for the SDK already on the runner
-          $sdkVersion = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\Include" -Directory |
-            Sort-Object Name -Descending | Select-Object -First 1 -ExpandProperty Name
-          Write-Host "SDK version: $sdkVersion"
-
           $wdkUrl = "https://go.microsoft.com/fwlink/?linkid=2196230"
-          Write-Host "Downloading WDK..."
+          Write-Host "Downloading WDK (10.0.22621)..."
           Invoke-WebRequest -Uri $wdkUrl -OutFile "$env:TEMP\wdksetup.exe"
 
-          Write-Host "Installing WDK (silent)..."
+          Write-Host "Installing WDK..."
           Start-Process -Wait -FilePath "$env:TEMP\wdksetup.exe" -ArgumentList "/quiet", "/norestart", "/ceip off"
 
-          # Verify WDK installed
-          if (Test-Path "C:\Program Files (x86)\Windows Kits\10\build\WindowsDriver.common.targets") {
-            Write-Host "WDK installed successfully"
+          $wdkVer = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\Include" -Directory |
+            Where-Object { Test-Path "$($_.FullName)\km\ntifs.h" } |
+            Sort-Object Name -Descending | Select-Object -First 1
+          if ($wdkVer) {
+            Write-Host "WDK headers OK: $($wdkVer.Name)"
           } else {
-            Write-Host "Checking alternate paths..."
-            Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\build" -ErrorAction SilentlyContinue
+            Write-Host "::error::ntifs.h not found after WDK install"
+            exit 1
           }
 
       - name: Install WDK VS extension
         run: |
-          $vsixFiles = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\Vsix\VS2022\*" -Filter "*.vsix" -ErrorAction SilentlyContinue
-          if ($vsixFiles) {
-            $vsixInstaller = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\resources\app\ServiceHub\Services\Microsoft.VisualStudio.Setup.Service\VSIXInstaller.exe" 2>$null
-            $vsixPath = $vsixFiles[0].FullName
-            Write-Host "Installing VSIX: $vsixPath"
-            Start-Process -Wait -FilePath "C:\Program Files (x86)\Microsoft Visual Studio\Installer\resources\app\ServiceHub\Services\Microsoft.VisualStudio.Setup.Service\VSIXInstaller.exe" -ArgumentList "/quiet", $vsixPath -ErrorAction SilentlyContinue
-          }
-          # Also try the WDK.vsix at the known path
-          $wdkVsix = "C:\Program Files (x86)\Windows Kits\10\Vsix\VS2022\WDK.vsix"
-          if (Test-Path $wdkVsix) {
-            Write-Host "Installing WDK VSIX..."
-            & "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\Common7\IDE\VSIXInstaller.exe" /quiet /admin $wdkVsix 2>$null
+          $wdkVsix = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\Vsix" -Recurse -Filter "WDK.vsix" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($wdkVsix) {
+            Write-Host "Installing: $($wdkVsix.FullName)"
+            Start-Process -Wait -FilePath "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\Common7\IDE\VSIXInstaller.exe" `
+              -ArgumentList "/quiet", "/admin", $wdkVsix.FullName -ErrorAction SilentlyContinue
           }
 
       - name: Build Kernel.sys
         run: |
-          msbuild Kernel\Kernel.vcxproj /p:Configuration=Release /p:Platform=x64 /t:Build
-        continue-on-error: true
+          $wdkVer = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\Include" -Directory |
+            Where-Object { Test-Path "$($_.FullName)\km" } |
+            Sort-Object Name -Descending | Select-Object -First 1 -ExpandProperty Name
+          Write-Host "Building with WDK $wdkVer"
+          msbuild Kernel\Kernel.vcxproj /p:Configuration=Release /p:Platform=x64 /p:WindowsTargetPlatformVersion=$wdkVer /t:Build
 
-      - name: Build with fallback (direct cl.exe)
-        if: failure()
+      - name: Find and upload outputs
         run: |
-          Write-Host "MSBuild failed, trying direct compilation..."
-          # This is a fallback - the MSBuild approach above should work in most cases
-          Write-Host "Check build logs above for missing WDK components"
+          Write-Host "Searching for Kernel.sys..."
+          Get-ChildItem -Path . -Recurse -Filter "Kernel.sys" | ForEach-Object { Write-Host $_.FullName }
 
       - name: Upload Kernel artifact
         uses: actions/upload-artifact@v4
-        if: always()
         with:
           name: kernel-driver
           path: |
-            x64/Release/Kernel/**
-            Kernel/x64/Release/**
+            **/Kernel.sys
+            **/Kernel.pdb
+            **/Kernel.inf
           if-no-files-found: warn
 
   package:
