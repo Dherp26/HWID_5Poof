@@ -47,7 +47,6 @@ void SpoofEfiVariables(RNG_STATE *rng)
 
     SpoofVariable(rng, &MsGuid, L"MachineId");
     SpoofVariable(rng, &MsGuid, L"HardwareConfig");
-    SpoofVariable(rng, &GlobalVarGuid, L"BootOrder");
 
     Print(L"[INFO] EFI variable spoofing pass complete\n");
 }
