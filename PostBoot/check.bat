@@ -67,6 +67,12 @@ echo == Registry: SQMClient ==
 reg query "HKLM\SOFTWARE\Microsoft\SQMClient" /v MachineId 2>nul
 echo.
 
+echo == Registry: TPM ==
+reg query "HKLM\SYSTEM\CurrentControlSet\Services\TPM\WMI" /v WindowsAIKHash 2>nul
+reg query "HKLM\SOFTWARE\Microsoft\Tpm" /v OwnerAuthFull 2>nul
+reg query "HKLM\SOFTWARE\Microsoft\Tpm" /v Spec 2>nul
+echo.
+
 echo  ========================================
 echo       Screenshot this for comparison
 echo  ========================================

@@ -177,6 +177,35 @@ static void SpoofSQMClient(void) {
     }
 }
 
+static void SpoofTPMRegistry(void) {
+    HKEY hKey;
+    if (RegOpenKeyExA(HKEY_LOCAL_MACHINE,
+            "SYSTEM\\CurrentControlSet\\Services\\TPM\\WMI",
+            0, KEY_WRITE, &hKey) == ERROR_SUCCESS) {
+        char ekId[39];
+        FormatGUID(ekId, sizeof(ekId));
+        if (RegSetValueExA(hKey, "WindowsAIKHash", 0, REG_SZ, (LPBYTE)ekId, (DWORD)strlen(ekId) + 1) == ERROR_SUCCESS)
+            printf("[DONE] TPM AIKHash       -> %s\n", ekId);
+        RegCloseKey(hKey);
+    }
+
+    HKEY hTpm;
+    if (RegCreateKeyExA(HKEY_LOCAL_MACHINE,
+            "SOFTWARE\\Microsoft\\Tpm",
+            0, NULL, 0, KEY_WRITE, NULL, &hTpm, NULL) == ERROR_SUCCESS) {
+        char ownerId[39];
+        FormatGUID(ownerId, sizeof(ownerId));
+        if (RegSetValueExA(hTpm, "OwnerAuthFull", 0, REG_SZ, (LPBYTE)ownerId, (DWORD)strlen(ownerId) + 1) == ERROR_SUCCESS)
+            printf("[DONE] TPM OwnerAuth     -> %s\n", ownerId);
+
+        DWORD val = rand() % 0xFFFF;
+        if (RegSetValueExA(hTpm, "Spec", 0, REG_DWORD, (LPBYTE)&val, sizeof(val)) == ERROR_SUCCESS)
+            printf("[DONE] TPM Spec          -> %u\n", val);
+        RegCloseKey(hTpm);
+    }
+    printf("[INFO] TPM registry spoofed (software-level)\n");
+}
+
 static void RestartAdapters(void) {
     printf("[INFO] Restarting network adapters...\n");
     system("powershell -NoProfile -Command \"Get-NetAdapter | Restart-NetAdapter -Confirm:$false\" 2>nul");
@@ -214,7 +243,11 @@ int main(void) {
     SpoofSQMClient();
     printf("\n");
 
-    printf("== Phase 3: Apply Changes ==\n");
+    printf("== Phase 3: TPM (Registry) ==\n");
+    SpoofTPMRegistry();
+    printf("\n");
+
+    printf("== Phase 4: Apply Changes ==\n");
     if (macs > 0)
         RestartAdapters();
     printf("\n");
@@ -229,6 +262,7 @@ int main(void) {
     printf("       InstallDate   : Randomized         \n");
     printf("       BuildGUID     : Randomized         \n");
     printf("       SQMClient ID  : Randomized         \n");
+    printf("       TPM Registry  : Randomized         \n");
     printf("  ========================================\n");
     printf("       Restart PC to fully apply changes  \n");
     printf("  ========================================\n\n");

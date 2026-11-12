@@ -61,7 +61,7 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
     Print(L"  ║  NIC    : Attempted                   ║\n");
     Print(L"  ║  Disk   : Best-effort (use KDriver)   ║\n");
     Print(L"  ║  EFI Var: Attempted                   ║\n");
-    Print(L"  ║  TPM    : Hooked (if present)          ║\n");
+    Print(L"  ║  TPM    : Skipped (use PostBoot.exe)    ║\n");
     Print(L"  ╠══════════════════════════════════════╣\n");
     Print(L"  ║  Type 'exit' to boot Windows          ║\n");
     Print(L"  ╚══════════════════════════════════════╝\n");
