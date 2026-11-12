@@ -31,6 +31,28 @@ jobs:
           name: hwid-efi
           path: EFI-Spoofer/build/hwid.efi
 
+  build-postboot:
+    name: PostBoot Tool (User-mode)
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup MSBuild
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Build PostBoot.exe
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
+          cl.exe /Fe:PostBoot.exe /O2 /W3 PostBoot\spoof.c advapi32.lib user32.lib
+          if exist PostBoot.exe (echo Build OK) else (echo Build FAILED & exit /b 1)
+
+      - name: Upload PostBoot artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: postboot-tool
+          path: PostBoot.exe
+
   build-kernel:
     name: Kernel Driver (Post-Boot)
     runs-on: windows-2022
@@ -93,7 +115,7 @@ jobs:
 
   package:
     name: Package Release
-    needs: [build-efi, build-kernel]
+    needs: [build-efi, build-kernel, build-postboot]
     runs-on: ubuntu-latest
     if: always()
     steps:
@@ -112,6 +134,13 @@ jobs:
           path: release/
         continue-on-error: true
 
+      - name: Download PostBoot artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: postboot-tool
+          path: release/
+        continue-on-error: true
+
       - name: Download UEFI Shell
         run: |
           cd release
@@ -125,6 +154,7 @@ jobs:
           mkdir -p release/USB_Ready/EFI/Boot
           cp release/hwid.efi release/USB_Ready/
           cp release/bootx64.efi release/USB_Ready/EFI/Boot/
+          test -f release/PostBoot.exe && cp release/PostBoot.exe release/USB_Ready/
           echo "=== USB_Ready ===" && find release/USB_Ready -type f
 
       - name: Upload full release
