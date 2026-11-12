@@ -74,7 +74,7 @@ jobs:
             Where-Object { Test-Path "$($_.FullName)\km" } |
             Sort-Object Name -Descending | Select-Object -First 1 -ExpandProperty Name
           Write-Host "Building with WDK $wdkVer"
-          msbuild Kernel\Kernel.vcxproj /p:Configuration=Release /p:Platform=x64 /p:WindowsTargetPlatformVersion=$wdkVer /t:Build
+          msbuild Kernel\Kernel.vcxproj /p:Configuration=Release /p:Platform=x64 /p:WindowsTargetPlatformVersion=$wdkVer /p:SignMode=Off /p:InfVerif_No_Settings=true /t:Build
 
       - name: Find and upload outputs
         run: |
