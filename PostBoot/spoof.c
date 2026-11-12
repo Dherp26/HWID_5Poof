@@ -1,4 +1,5 @@
 #define WIN32_LEAN_AND_MEAN
+#define _CRT_SECURE_NO_WARNINGS
 #include <windows.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -11,7 +12,7 @@ static BOOL IsElevated(void) {
         TOKEN_ELEVATION te;
         DWORD sz = sizeof(te);
         if (GetTokenInformation(token, TokenElevation, &te, sizeof(te), &sz))
-            ret = te.TokenElevation != 0;
+            ret = te.TokenIsElevated != 0;
         CloseHandle(token);
     }
     return ret;
