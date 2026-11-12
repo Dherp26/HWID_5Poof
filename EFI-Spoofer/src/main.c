@@ -47,8 +47,10 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
     Print(L"\n══════ Phase 4: EFI Variables ══════\n");
     SpoofEfiVariables(&rng);
 
+    // TPM hooks disabled — they interfere with Windows Measured Boot
+    // causing black screen after boot selection
     Print(L"\n══════ Phase 5: TPM Identity ══════\n");
-    SpoofTpm(&rng);
+    Print(L"[SKIP] TPM spoofing disabled (breaks Windows boot)\n");
 
     Print(L"\n");
     Print(L"  ╔══════════════════════════════════════╗\n");
