@@ -5,6 +5,8 @@
 *.o
 *.so
 *.efi
+!USB-SecureBoot/PreLoader.efi
+!USB-SecureBoot/HashTool.efi
 *.log
 *.user
 *.suo
@@ -20,3 +22,4 @@ build/
 *.opendb
 *.VC.db
 .vs/
+.vscode/

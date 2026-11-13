@@ -6,14 +6,14 @@ on:
   workflow_dispatch:
 
 jobs:
-  build-efi:
-    name: EFI Binaries (Pre-Boot)
+  build:
+    name: Build hwid.efi
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
 
       - name: Install dependencies
-        run: sudo apt-get update && sudo apt-get install -y gcc libc6-dev cmake make gnu-efi binutils sbsigntool
+        run: sudo apt-get update && sudo apt-get install -y gcc libc6-dev cmake make gnu-efi binutils
 
       - name: Build EFI Spoofer (hwid.efi)
         run: |
@@ -25,176 +25,8 @@ jobs:
           file hwid.efi
           ls -la hwid.efi
 
-      - name: Build DSE Bypass (dse.efi)
-        run: |
-          cd DSE-Bypass
-          mkdir -p build && cd build
-          cmake ..
-          make -j$(nproc)
-          echo "=== DSE Bypass ==="
-          file dse.efi
-          ls -la dse.efi
-
-      - name: Upload EFI artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: efi-binaries
-          path: |
-            EFI-Spoofer/build/hwid.efi
-            DSE-Bypass/build/dse.efi
-
-  build-windows:
-    name: Windows Binaries
-    runs-on: windows-2022
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Setup MSBuild
-        uses: microsoft/setup-msbuild@v2
-
-      - name: Install WDK
-        shell: powershell
-        run: |
-          $wdkUrl = "https://go.microsoft.com/fwlink/?linkid=2196230"
-          Write-Host "Downloading WDK (10.0.22621)..."
-          Invoke-WebRequest -Uri $wdkUrl -OutFile "$env:TEMP\wdksetup.exe"
-
-          Write-Host "Installing WDK (this takes ~5 minutes)..."
-          Start-Process -Wait -FilePath "$env:TEMP\wdksetup.exe" -ArgumentList "/quiet", "/norestart", "/ceip off"
-
-          $wdkVer = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\Include" -Directory |
-            Where-Object { Test-Path "$($_.FullName)\km\ntifs.h" } |
-            Sort-Object Name -Descending | Select-Object -First 1
-          if ($wdkVer) {
-            Write-Host "WDK OK: $($wdkVer.Name)"
-          } else {
-            Write-Host "::error::WDK headers not found"
-            exit 1
-          }
-
-      - name: Build Kernel.sys
-        shell: cmd
-        run: |
-          @echo off
-          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" amd64
-
-          :: Find WDK version
-          for /f "delims=" %%i in ('dir /b /ad /o-n "C:\Program Files (x86)\Windows Kits\10\Include"') do (
-            if exist "C:\Program Files (x86)\Windows Kits\10\Include\%%i\km\ntifs.h" (
-              set WDK_VER=%%i
-              goto :found
-            )
-          )
-          echo WDK not found & exit /b 1
-          :found
-          echo WDK version: %WDK_VER%
-
-          set WDK=C:\Program Files (x86)\Windows Kits\10
-          set INC=/I"%WDK%\Include\%WDK_VER%\km" /I"%WDK%\Include\%WDK_VER%\km\crt" /I"%WDK%\Include\%WDK_VER%\shared"
-          set DEFS=/D_AMD64_ /DAMD64 /DNTDDI_VERSION=0x0A000000 /D_WIN32_WINNT=0x0A00
-          set CFLAGS=/kernel /GS- /W3 /Gz %DEFS% %INC% /Zp8 /O2
-
-          echo === Compiling Kernel Driver ===
-          cd Kernel
-          cl.exe %CFLAGS% /c main.c /Fo:main.obj
-          if errorlevel 1 (echo main.c FAILED & exit /b 1)
-
-          cl.exe %CFLAGS% /c util.c /Fo:util.obj
-          if errorlevel 1 (echo util.c FAILED & exit /b 1)
-
-          set LIBPATH=/LIBPATH:"%WDK%\Lib\%WDK_VER%\km\x64"
-          set LIBS=ntoskrnl.lib hal.lib wmilib.lib BufferOverflowFastFailK.lib
-
-          echo === Linking Kernel.sys ===
-          link.exe /DRIVER /SUBSYSTEM:NATIVE /ENTRY:DriverEntry %LIBPATH% %LIBS% /OUT:Kernel.sys main.obj util.obj /NODEFAULTLIB
-          if errorlevel 1 (echo Link FAILED & exit /b 1)
-
-          echo === SUCCESS ===
-          dir Kernel.sys
-
-      - name: Build loader.exe
-        shell: cmd
-        run: |
-          @echo off
-          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" amd64
-          cd Loader
-          cl.exe /O2 /W3 /Fe:loader.exe loader.c advapi32.lib
-          if errorlevel 1 (echo FAILED & exit /b 1)
-          echo === loader.exe OK ===
-
-      - name: Build PostBoot.exe
-        shell: cmd
-        run: |
-          @echo off
-          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" amd64
-          cl.exe /Fe:PostBoot\PostBoot.exe /O2 /W3 PostBoot\spoof.c advapi32.lib user32.lib
-          if errorlevel 1 (echo FAILED & exit /b 1)
-          echo === PostBoot.exe OK ===
-
-      - name: Build dse.exe (DSE Bypass)
-        shell: cmd
-        run: |
-          @echo off
-          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" amd64
-          cd DSE-Windows
-          cl.exe /O2 /W3 /Fe:dse.exe dse.c advapi32.lib ntdll.lib
-          if errorlevel 1 (echo FAILED & exit /b 1)
-          echo === dse.exe OK ===
-
-      - name: Upload Windows artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: windows-binaries
-          path: |
-            Kernel/Kernel.sys
-            Loader/loader.exe
-            PostBoot/PostBoot.exe
-            PostBoot/check.bat
-            DSE-Windows/dse.exe
-
-  package:
-    name: Package Release
-    needs: [build-efi, build-windows]
-    runs-on: ubuntu-latest
-    if: always()
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Download EFI artifacts
-        uses: actions/download-artifact@v4
-        with:
-          name: efi-binaries
-          path: artifacts/efi/
-        continue-on-error: true
-
-      - name: Download Windows artifacts
-        uses: actions/download-artifact@v4
-        with:
-          name: windows-binaries
-          path: artifacts/win/
-        continue-on-error: true
-
-      - name: Create release package
-        run: |
-          mkdir -p release
-
-          echo "=== EFI files ==="
-          find artifacts/efi/ -type f 2>/dev/null && cp artifacts/efi/EFI-Spoofer/build/hwid.efi release/ 2>/dev/null || echo "no hwid.efi"
-          find artifacts/efi/ -type f 2>/dev/null && cp artifacts/efi/DSE-Bypass/build/dse.efi release/ 2>/dev/null || echo "no dse.efi"
-
-          echo "=== Windows files ==="
-          test -f artifacts/win/Kernel/Kernel.sys && cp artifacts/win/Kernel/Kernel.sys release/ || echo "no Kernel.sys"
-          test -f artifacts/win/Loader/loader.exe && cp artifacts/win/Loader/loader.exe release/ || echo "no loader.exe"
-          test -f artifacts/win/PostBoot/PostBoot.exe && cp artifacts/win/PostBoot/PostBoot.exe release/ || echo "no PostBoot.exe"
-          test -f artifacts/win/PostBoot/check.bat && cp artifacts/win/PostBoot/check.bat release/ || echo "no check.bat"
-          test -f artifacts/win/DSE-Windows/dse.exe && cp artifacts/win/DSE-Windows/dse.exe release/ || echo "no dse.exe"
-
-          echo "=== Release contents ==="
-          ls -la release/
-
-      - name: Upload release package
+      - name: Upload hwid.efi
         uses: actions/upload-artifact@v4
         with:
           name: hwid-spoofer-release
-          path: release/
-          if-no-files-found: warn
+          path: EFI-Spoofer/build/hwid.efi
