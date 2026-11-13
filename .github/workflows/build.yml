@@ -3,58 +3,48 @@ name: Build HWID Spoofer
 on:
   push:
     branches: [main]
-  pull_request:
-    branches: [main]
   workflow_dispatch:
 
 jobs:
   build-efi:
-    name: EFI Spoofer (Pre-Boot)
+    name: EFI Binaries (Pre-Boot)
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
 
       - name: Install dependencies
-        run: sudo apt-get update && sudo apt-get install -y gcc libc6-dev cmake make gnu-efi binutils
+        run: sudo apt-get update && sudo apt-get install -y gcc libc6-dev cmake make gnu-efi binutils sbsigntool
 
-      - name: Build hwid.efi
+      - name: Build EFI Spoofer (hwid.efi)
         run: |
           cd EFI-Spoofer
-          mkdir build && cd build
+          mkdir -p build && cd build
           cmake ..
           make -j$(nproc)
+          echo "=== EFI Spoofer ==="
           file hwid.efi
+          ls -la hwid.efi
 
-      - name: Upload EFI artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: hwid-efi
-          path: EFI-Spoofer/build/hwid.efi
-
-  build-postboot:
-    name: PostBoot Tool (User-mode)
-    runs-on: windows-2022
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Setup MSBuild
-        uses: microsoft/setup-msbuild@v2
-
-      - name: Build PostBoot.exe
-        shell: cmd
+      - name: Build DSE Bypass (dse.efi)
         run: |
-          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
-          cl.exe /Fe:PostBoot.exe /O2 /W3 PostBoot\spoof.c advapi32.lib user32.lib
-          if exist PostBoot.exe (echo Build OK) else (echo Build FAILED & exit /b 1)
+          cd DSE-Bypass
+          mkdir -p build && cd build
+          cmake ..
+          make -j$(nproc)
+          echo "=== DSE Bypass ==="
+          file dse.efi
+          ls -la dse.efi
 
-      - name: Upload PostBoot artifact
+      - name: Upload EFI artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: postboot-tool
-          path: PostBoot.exe
+          name: efi-binaries
+          path: |
+            EFI-Spoofer/build/hwid.efi
+            DSE-Bypass/build/dse.efi
 
-  build-kernel:
-    name: Kernel Driver (Post-Boot)
+  build-windows:
+    name: Windows Binaries
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
@@ -63,102 +53,136 @@ jobs:
         uses: microsoft/setup-msbuild@v2
 
       - name: Install WDK
+        shell: powershell
         run: |
           $wdkUrl = "https://go.microsoft.com/fwlink/?linkid=2196230"
           Write-Host "Downloading WDK (10.0.22621)..."
           Invoke-WebRequest -Uri $wdkUrl -OutFile "$env:TEMP\wdksetup.exe"
 
-          Write-Host "Installing WDK..."
+          Write-Host "Installing WDK (this takes ~5 minutes)..."
           Start-Process -Wait -FilePath "$env:TEMP\wdksetup.exe" -ArgumentList "/quiet", "/norestart", "/ceip off"
 
           $wdkVer = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\Include" -Directory |
             Where-Object { Test-Path "$($_.FullName)\km\ntifs.h" } |
             Sort-Object Name -Descending | Select-Object -First 1
           if ($wdkVer) {
-            Write-Host "WDK headers OK: $($wdkVer.Name)"
+            Write-Host "WDK OK: $($wdkVer.Name)"
           } else {
-            Write-Host "::error::ntifs.h not found after WDK install"
+            Write-Host "::error::WDK headers not found"
             exit 1
           }
 
-      - name: Install WDK VS extension
-        run: |
-          $wdkVsix = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\Vsix" -Recurse -Filter "WDK.vsix" -ErrorAction SilentlyContinue | Select-Object -First 1
-          if ($wdkVsix) {
-            Write-Host "Installing: $($wdkVsix.FullName)"
-            Start-Process -Wait -FilePath "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\Common7\IDE\VSIXInstaller.exe" `
-              -ArgumentList "/quiet", "/admin", $wdkVsix.FullName -ErrorAction SilentlyContinue
-          }
-
       - name: Build Kernel.sys
+        shell: cmd
         run: |
-          $wdkVer = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\Include" -Directory |
-            Where-Object { Test-Path "$($_.FullName)\km" } |
-            Sort-Object Name -Descending | Select-Object -First 1 -ExpandProperty Name
-          Write-Host "Building with WDK $wdkVer"
-          msbuild Kernel\Kernel.vcxproj /p:Configuration=Release /p:Platform=x64 /p:WindowsTargetPlatformVersion=$wdkVer /p:SignMode=Off /p:InfVerif_No_Settings=true /t:Build
+          @echo off
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" amd64
 
-      - name: Find and upload outputs
+          :: Find WDK version
+          for /f "delims=" %%i in ('dir /b /ad /o-n "C:\Program Files (x86)\Windows Kits\10\Include"') do (
+            if exist "C:\Program Files (x86)\Windows Kits\10\Include\%%i\km\ntifs.h" (
+              set WDK_VER=%%i
+              goto :found
+            )
+          )
+          echo WDK not found & exit /b 1
+          :found
+          echo WDK version: %WDK_VER%
+
+          set WDK=C:\Program Files (x86)\Windows Kits\10
+          set INC=/I"%WDK%\Include\%WDK_VER%\km" /I"%WDK%\Include\%WDK_VER%\km\crt" /I"%WDK%\Include\%WDK_VER%\shared"
+          set DEFS=/D_AMD64_ /DAMD64 /DNTDDI_VERSION=0x0A000000 /D_WIN32_WINNT=0x0A00
+          set CFLAGS=/kernel /GS- /W3 /Gz %DEFS% %INC% /Zp8 /O2
+
+          echo === Compiling Kernel Driver ===
+          cd Kernel
+          cl.exe %CFLAGS% /c main.c /Fo:main.obj
+          if errorlevel 1 (echo main.c FAILED & exit /b 1)
+
+          cl.exe %CFLAGS% /c util.c /Fo:util.obj
+          if errorlevel 1 (echo util.c FAILED & exit /b 1)
+
+          set LIBPATH=/LIBPATH:"%WDK%\Lib\%WDK_VER%\km\x64"
+          set LIBS=ntoskrnl.lib hal.lib wmilib.lib BufferOverflowFastFailK.lib
+
+          echo === Linking Kernel.sys ===
+          link.exe /DRIVER /SUBSYSTEM:NATIVE /ENTRY:DriverEntry %LIBPATH% %LIBS% /OUT:Kernel.sys main.obj util.obj /NODEFAULTLIB
+          if errorlevel 1 (echo Link FAILED & exit /b 1)
+
+          echo === SUCCESS ===
+          dir Kernel.sys
+
+      - name: Build loader.exe
+        shell: cmd
         run: |
-          Write-Host "Searching for Kernel.sys..."
-          Get-ChildItem -Path . -Recurse -Filter "Kernel.sys" | ForEach-Object { Write-Host $_.FullName }
+          @echo off
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" amd64
+          cd Loader
+          cl.exe /O2 /W3 /Fe:loader.exe loader.c advapi32.lib
+          if errorlevel 1 (echo FAILED & exit /b 1)
+          echo === loader.exe OK ===
 
-      - name: Upload Kernel artifact
+      - name: Build PostBoot.exe
+        shell: cmd
+        run: |
+          @echo off
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" amd64
+          cl.exe /Fe:PostBoot\PostBoot.exe /O2 /W3 PostBoot\spoof.c advapi32.lib user32.lib
+          if errorlevel 1 (echo FAILED & exit /b 1)
+          echo === PostBoot.exe OK ===
+
+      - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: kernel-driver
+          name: windows-binaries
           path: |
-            **/Kernel.sys
-            **/Kernel.pdb
-            **/Kernel.inf
-          if-no-files-found: warn
+            Kernel/Kernel.sys
+            Loader/loader.exe
+            PostBoot/PostBoot.exe
+            PostBoot/check.bat
 
   package:
     name: Package Release
-    needs: [build-efi, build-kernel, build-postboot]
+    needs: [build-efi, build-windows]
     runs-on: ubuntu-latest
     if: always()
     steps:
       - uses: actions/checkout@v4
 
-      - name: Download EFI artifact
+      - name: Download EFI artifacts
         uses: actions/download-artifact@v4
         with:
-          name: hwid-efi
-          path: release/
-
-      - name: Download Kernel artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: kernel-driver
-          path: release/
+          name: efi-binaries
+          path: artifacts/efi/
         continue-on-error: true
 
-      - name: Download PostBoot artifact
+      - name: Download Windows artifacts
         uses: actions/download-artifact@v4
         with:
-          name: postboot-tool
-          path: release/
+          name: windows-binaries
+          path: artifacts/win/
         continue-on-error: true
 
-      - name: Download UEFI Shell
+      - name: Create release package
         run: |
-          cd release
-          curl -sL -o ShellBinPkg.zip "https://github.com/tianocore/edk2/releases/download/edk2-stable201905/ShellBinPkg.zip"
-          unzip -j ShellBinPkg.zip "ShellBinPkg/UefiShell/X64/Shell.efi" -d .
-          mv Shell.efi bootx64.efi
-          rm ShellBinPkg.zip
+          mkdir -p release
 
-      - name: Create USB-ready package
-        run: |
-          mkdir -p release/USB_Ready/EFI/Boot
-          cp release/hwid.efi release/USB_Ready/
-          cp release/bootx64.efi release/USB_Ready/EFI/Boot/
-          test -f release/PostBoot.exe && cp release/PostBoot.exe release/USB_Ready/
-          echo "=== USB_Ready ===" && find release/USB_Ready -type f
+          echo "=== EFI files ==="
+          find artifacts/efi/ -type f 2>/dev/null && cp artifacts/efi/EFI-Spoofer/build/hwid.efi release/ 2>/dev/null || echo "no hwid.efi"
+          find artifacts/efi/ -type f 2>/dev/null && cp artifacts/efi/DSE-Bypass/build/dse.efi release/ 2>/dev/null || echo "no dse.efi"
 
-      - name: Upload full release
+          echo "=== Windows files ==="
+          test -f artifacts/win/Kernel/Kernel.sys && cp artifacts/win/Kernel/Kernel.sys release/ || echo "no Kernel.sys"
+          test -f artifacts/win/Loader/loader.exe && cp artifacts/win/Loader/loader.exe release/ || echo "no loader.exe"
+          test -f artifacts/win/PostBoot/PostBoot.exe && cp artifacts/win/PostBoot/PostBoot.exe release/ || echo "no PostBoot.exe"
+          test -f artifacts/win/PostBoot/check.bat && cp artifacts/win/PostBoot/check.bat release/ || echo "no check.bat"
+
+          echo "=== Release contents ==="
+          ls -la release/
+
+      - name: Upload release package
         uses: actions/upload-artifact@v4
         with:
-          name: hwid-spoofer-full
+          name: hwid-spoofer-release
           path: release/
+          if-no-files-found: warn
