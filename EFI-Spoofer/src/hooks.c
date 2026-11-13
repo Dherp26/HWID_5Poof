@@ -22,7 +22,7 @@ static IopLoadDriver_t gOrigIopLoadDriver = NULL;
 
 static BOOLEAN gDiskDone = FALSE;
 static BOOLEAN gNicDone = FALSE;
-static BOOLEAN gSmbiosDone = FALSE;
+static BOOLEAN gSmbiosDone = TRUE; /* EFI-level already patched SMBIOS with random serials */
 
 #define HOOK_SIZE 14
 static UINT8 gOrigBytes[HOOK_SIZE];
