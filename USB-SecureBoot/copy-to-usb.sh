@@ -1,5 +1,5 @@
 #!/bin/bash
-# Copy SecureBoot spoofer files to USB drive on macOS
+# Copy HWID Spoofer to USB (PreLoader + HashTool)
 # Usage: ./copy-to-usb.sh /Volumes/YOUR_USB_NAME
 
 USB="$1"
@@ -13,24 +13,31 @@ fi
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
+# Check required files
+for f in PreLoader.efi HashTool.efi hwid.efi; do
+    if [ ! -f "$SCRIPT_DIR/$f" ]; then
+        echo "[ERROR] $f not found in $SCRIPT_DIR"
+        echo "        Download it first."
+        exit 1
+    fi
+done
+
 echo "=== Copying to $USB ==="
 mkdir -p "$USB/EFI/BOOT"
 
-cp "$SCRIPT_DIR/EFI/BOOT/BOOTX64.EFI" "$USB/EFI/BOOT/BOOTX64.EFI"
-echo "[DONE] BOOTX64.EFI (shim)"
+cp "$SCRIPT_DIR/PreLoader.efi" "$USB/EFI/BOOT/BOOTX64.EFI"
+echo "[DONE] BOOTX64.EFI (PreLoader)"
 
-cp "$SCRIPT_DIR/EFI/BOOT/grubx64.efi" "$USB/EFI/BOOT/grubx64.efi"
-echo "[DONE] grubx64.efi (HWID spoofer)"
+cp "$SCRIPT_DIR/hwid.efi" "$USB/EFI/BOOT/loader.efi"
+echo "[DONE] loader.efi (HWID Spoofer v8.0)"
 
-cp "$SCRIPT_DIR/EFI/BOOT/mmx64.efi" "$USB/EFI/BOOT/mmx64.efi"
-echo "[DONE] mmx64.efi (MokManager)"
-
-cp "$SCRIPT_DIR/MOK.der" "$USB/MOK.der"
-echo "[DONE] MOK.der (certificate)"
+cp "$SCRIPT_DIR/HashTool.efi" "$USB/EFI/BOOT/HashTool.efi"
+echo "[DONE] HashTool.efi"
 
 echo ""
-echo "=== Verification ==="
+echo "=== USB Contents ==="
 ls -lh "$USB/EFI/BOOT/"
-ls -lh "$USB/MOK.der"
 echo ""
 echo "=== Ready! ==="
+echo "First boot: enroll hash via HashTool"
+echo "After that: boot from USB -> spoof -> play"
