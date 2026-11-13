@@ -131,6 +131,16 @@ jobs:
           if errorlevel 1 (echo FAILED & exit /b 1)
           echo === PostBoot.exe OK ===
 
+      - name: Build dse.exe (DSE Bypass)
+        shell: cmd
+        run: |
+          @echo off
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" amd64
+          cd DSE-Windows
+          cl.exe /O2 /W3 /Fe:dse.exe dse.c advapi32.lib ntdll.lib
+          if errorlevel 1 (echo FAILED & exit /b 1)
+          echo === dse.exe OK ===
+
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -140,6 +150,7 @@ jobs:
             Loader/loader.exe
             PostBoot/PostBoot.exe
             PostBoot/check.bat
+            DSE-Windows/dse.exe
 
   package:
     name: Package Release
@@ -176,6 +187,7 @@ jobs:
           test -f artifacts/win/Loader/loader.exe && cp artifacts/win/Loader/loader.exe release/ || echo "no loader.exe"
           test -f artifacts/win/PostBoot/PostBoot.exe && cp artifacts/win/PostBoot/PostBoot.exe release/ || echo "no PostBoot.exe"
           test -f artifacts/win/PostBoot/check.bat && cp artifacts/win/PostBoot/check.bat release/ || echo "no check.bat"
+          test -f artifacts/win/DSE-Windows/dse.exe && cp artifacts/win/DSE-Windows/dse.exe release/ || echo "no dse.exe"
 
           echo "=== Release contents ==="
           ls -la release/
