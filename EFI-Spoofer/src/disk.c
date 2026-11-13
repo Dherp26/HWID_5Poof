@@ -76,19 +76,96 @@ typedef struct {
 } ATA_IDENTIFY_PARTIAL;
 #pragma pack()
 
-static void RandomizeAtaString(RNG_STATE *rng, CHAR8 *str, UINTN len)
-{
-    char buf[64];
-    UINTN genLen = (len < 63) ? len : 63;
-    RandomAlphaNum(rng, buf, (int)genLen);
+#define MAX_HOOKED_DISKS 16
 
-    for (UINTN i = 0; i < len; i += 2)
+typedef struct {
+    EFI_DISK_INFO_PROTO     *proto;
+    EFI_DISK_INFO_IDENTIFY   origIdentify;
+    UINT8                    spoofedData[4096];
+    UINT32                   spoofedSize;
+    int                      isAta;
+} HOOKED_DISK;
+
+static HOOKED_DISK g_HookedDisks[MAX_HOOKED_DISKS];
+static UINTN g_HookedCount = 0;
+
+static HOOKED_DISK *FindHookedDisk(EFI_DISK_INFO_PROTO *proto)
+{
+    for (UINTN i = 0; i < g_HookedCount; i++)
     {
-        if (i + 1 < len)
+        if (g_HookedDisks[i].proto == proto)
+            return &g_HookedDisks[i];
+    }
+    return NULL;
+}
+
+static EFI_STATUS EFIAPI HookedIdentify(
+    EFI_DISK_INFO_PROTO *This,
+    VOID *IdentifyData,
+    UINT32 *IdentifyDataSize)
+{
+    HOOKED_DISK *hd = FindHookedDisk(This);
+    if (hd && hd->spoofedSize > 0 && IdentifyData && IdentifyDataSize)
+    {
+        if (*IdentifyDataSize < hd->spoofedSize)
         {
-            str[i] = buf[i + 1];
-            str[i + 1] = buf[i];
+            *IdentifyDataSize = hd->spoofedSize;
+            return EFI_BUFFER_TOO_SMALL;
         }
+        CopyMem(IdentifyData, hd->spoofedData, hd->spoofedSize);
+        *IdentifyDataSize = hd->spoofedSize;
+        return EFI_SUCCESS;
+    }
+
+    if (hd)
+        return hd->origIdentify(This, IdentifyData, IdentifyDataSize);
+
+    return EFI_UNSUPPORTED;
+}
+
+// ATA strings are byte-swapped in pairs
+static void WriteAtaString(CHAR8 *field, const char *src, UINTN fieldLen)
+{
+    UINTN srcLen = 0;
+    while (src[srcLen]) srcLen++;
+
+    for (UINTN i = 0; i < fieldLen; i += 2)
+    {
+        char c0 = (i < srcLen) ? src[i] : ' ';
+        char c1 = (i + 1 < srcLen) ? src[i + 1] : ' ';
+        if (i + 1 < fieldLen)
+        {
+            field[i] = c1;      // ATA byte-swap
+            field[i + 1] = c0;
+        }
+    }
+}
+
+static void GenRealisticAtaSerial(RNG_STATE *rng, char *buf)
+{
+    // Samsung NVMe/SSD serial format: "S" + 3 alphanum + "N" + 7 digits (like S6B2NS0T123456)
+    // WD: "WD-WMC" + 7 alphanum
+    // Seagate: 8 alphanum
+    int style = RngNext(rng) % 3;
+    if (style == 0)
+    {
+        buf[0] = 'S';
+        RandomAlphaNum(rng, buf + 1, 3);
+        buf[4] = 'N';
+        RandomDigits(rng, buf + 5, 7);
+        buf[12] = '\0';
+    }
+    else if (style == 1)
+    {
+        buf[0] = 'W'; buf[1] = 'D'; buf[2] = '-';
+        buf[3] = 'W'; buf[4] = 'M'; buf[5] = 'C';
+        RandomAlphaNum(rng, buf + 6, 7);
+        buf[13] = '\0';
+    }
+    else
+    {
+        RandomAlphaNum(rng, buf, 8);
+        buf[8] = '\0';
     }
 }
 
@@ -132,11 +209,28 @@ void SpoofDiskIdentity(RNG_STATE *rng)
                 && identifySize >= sizeof(ATA_IDENTIFY_PARTIAL))
             {
                 ATA_IDENTIFY_PARTIAL *id = (ATA_IDENTIFY_PARTIAL *)identifyBuf;
-                RandomizeAtaString(rng, id->serialNumber, 20);
-                RandomizeAtaString(rng, id->firmwareRev, 8);
-                RandomizeAtaString(rng, id->modelNumber, 40);
+                char serial[20];
+                GenRealisticAtaSerial(rng, serial);
+                WriteAtaString(id->serialNumber, serial, 20);
+                // Keep firmwareRev and modelNumber — not unique identifiers
 
-                Print(L"  [INFO] Disk %d (ATA): identity buffer spoofed\n", i);
+                if (g_HookedCount < MAX_HOOKED_DISKS)
+                {
+                    HOOKED_DISK *hd = &g_HookedDisks[g_HookedCount];
+                    hd->proto = diskInfo;
+                    hd->origIdentify = diskInfo->Identify;
+                    CopyMem(hd->spoofedData, identifyBuf, identifySize);
+                    hd->spoofedSize = identifySize;
+                    hd->isAta = 1;
+                    diskInfo->Identify = HookedIdentify;
+                    g_HookedCount++;
+
+                    Print(L"  [DONE] Disk %d (ATA): spoofed + hooked\n", i);
+                }
+                else
+                {
+                    Print(L"  [INFO] Disk %d (ATA): spoofed (no hook slot)\n", i);
+                }
                 spoofed++;
             }
             else
@@ -154,11 +248,33 @@ void SpoofDiskIdentity(RNG_STATE *rng)
             status = diskInfo->Identify(diskInfo, identifyBuf, &identifySize);
             if (!EFI_ERROR(status) && identifySize >= 384)
             {
-                RandomAlphaNum(rng, (char *)(identifyBuf + 4), 20);
-                RandomAlphaNum(rng, (char *)(identifyBuf + 24), 40);
-                RandomAlphaNum(rng, (char *)(identifyBuf + 64), 8);
+                // NVMe Identify Controller: only spoof serial (offset 4, 20 bytes)
+                // Keep model (offset 24) and firmware (offset 64)
+                char nvmeSerial[24];
+                GenRealisticAtaSerial(rng, nvmeSerial);
+                UINTN slen = 0;
+                while (nvmeSerial[slen]) slen++;
+                CopyMem(identifyBuf + 4, nvmeSerial, slen);
+                for (UINTN pad = slen; pad < 20; pad++)
+                    identifyBuf[4 + pad] = ' ';
 
-                Print(L"  [INFO] Disk %d (NVMe): identity buffer spoofed\n", i);
+                if (g_HookedCount < MAX_HOOKED_DISKS)
+                {
+                    HOOKED_DISK *hd = &g_HookedDisks[g_HookedCount];
+                    hd->proto = diskInfo;
+                    hd->origIdentify = diskInfo->Identify;
+                    CopyMem(hd->spoofedData, identifyBuf, identifySize);
+                    hd->spoofedSize = identifySize;
+                    hd->isAta = 0;
+                    diskInfo->Identify = HookedIdentify;
+                    g_HookedCount++;
+
+                    Print(L"  [DONE] Disk %d (NVMe): spoofed + hooked\n", i);
+                }
+                else
+                {
+                    Print(L"  [INFO] Disk %d (NVMe): spoofed (no hook slot)\n", i);
+                }
                 spoofed++;
             }
             else
@@ -174,7 +290,6 @@ void SpoofDiskIdentity(RNG_STATE *rng)
     }
 
     BS->FreePool(handles);
-    Print(L"[INFO] Disk identity spoofed on %d/%d device(s)\n",
+    Print(L"[INFO] Disk identity spoofed+hooked on %d/%d device(s)\n",
           spoofed, handleCount);
-    Print(L"[WARN] OS may re-read from hardware. Kernel driver still needed for disks.\n");
 }

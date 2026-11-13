@@ -1,12 +1,12 @@
-# HWID Spoofer — EFI Pre-Boot + Kernel Post-Boot
+# HWID Spoofer — EFI Pre-Boot + Post-Boot Registry
 
-A two-stage hardware ID spoofer that randomizes system identifiers before and after Windows boots.
+A two-stage hardware ID spoofer for bypassing HWID bans. Works with **Secure Boot ON** and **TPM ON**.
 
-## Architecture
+## How It Works
 
 ### Stage 1: EFI Pre-Boot (`EFI-Spoofer/`)
 
-A UEFI application that runs **before Windows loads**, modifying hardware identifiers in memory.
+A UEFI application that runs **before Windows loads**, modifying hardware identifiers in memory. Uses **PreLoader** (Microsoft-signed) to run with Secure Boot enabled.
 
 **What it spoofs:**
 
@@ -21,34 +21,84 @@ A UEFI application that runs **before Windows loads**, modifying hardware identi
 | NIC MAC Address | EFI_SIMPLE_NETWORK_PROTOCOL StationAddress | Best-effort* |
 | Disk Identity | EFI_DISK_INFO_PROTOCOL Identify buffer | Best-effort* |
 | EFI Variables | SetVariable for MachineId, HardwareConfig | Until reboot |
-| TPM Identity | TCG2 protocol hooks (manufacturer, EK, PCR values) | Until reboot |
 
-\* Best-effort: Windows may re-read directly from hardware using its own drivers, overriding EFI-level changes.
+\* Best-effort: Windows may re-read directly from hardware using its own drivers.
 
-**How it works:**
-1. Boots from USB via UEFI Shell
-2. Initializes xorshift64 RNG seeded from EFI timer
-3. Locates SMBIOS entry point (memory scan, EFI config table, HOB list)
-4. Patches all SMBIOS table strings and fields with random data
-5. Enumerates NICs, sets random locally-administered MAC addresses
-6. Enumerates disks, randomizes ATA/NVMe identity buffers
-7. Overwrites known EFI variables with random values
-8. Hooks TCG2 protocol to intercept TPM capability/command responses
-9. Returns to UEFI Shell — type `exit` to boot Windows
+After spoofing, hwid.efi **automatically chainloads Windows Boot Manager** — no manual typing needed.
 
-### Stage 2: Kernel Driver (`Kernel/`)
+### Stage 2: PostBoot.exe (`PostBoot/`)
 
-A Windows kernel-mode driver (KMDF) that hooks IRP dispatch functions to intercept hardware identity queries **after** Windows boots.
+A standalone Windows console app (no driver needed) that spoofs registry-based identifiers. Run **once** as Administrator before installing your game.
 
 **What it spoofs:**
 
-| Target | Method |
-|--------|--------|
-| Disk Serials | IRP hook on disk.sys, partmgr, storport (SMART_RCV_DRIVE_DATA, STORAGE_QUERY_PROPERTY) |
-| NIC MAC | IRP hook on NDIS miniport drivers |
-| GPU Serial | IRP hook on nvlddmkm (NVIDIA) |
-| Volume Serials | IRP hook on mountmgr, mountdev |
-| SMBIOS (WMI) | Patches WmipSMBiosTablePhysicalAddress, ExpBootEnvironmentInformation |
+| Target | Registry Key |
+|--------|-------------|
+| NIC MAC Address | NetworkAddress per adapter |
+| MachineGuid | HKLM\SOFTWARE\Microsoft\Cryptography |
+| HwProfileGuid | HKLM\SYSTEM\...\Hardware Profiles\0001 |
+| ProductId | HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion |
+| InstallDate | HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion |
+| BuildGUID | HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion |
+| SQMClient MachineId | HKLM\SOFTWARE\Microsoft\SQMClient |
+| TPM AIKHash | HKLM\SYSTEM\...\Services\TPM\WMI |
+| TPM OwnerAuth | HKLM\SOFTWARE\Microsoft\Tpm |
+| TPM Spec | HKLM\SOFTWARE\Microsoft\Tpm |
+
+### Stage 3: Kernel Driver (`Kernel/`) — Optional, Advanced
+
+A Windows KMDF driver that hooks IRP dispatch for disk/NIC/GPU/volume spoofing. **Not recommended** — requires test signing mode which anti-cheat detects.
+
+## Quick Start
+
+### First Time Setup
+
+1. **Format USB** as FAT32
+2. **Download** the latest `hwid-spoofer-full` artifact from [GitHub Actions](../../actions)
+3. **Copy** the `USB_Ready/` contents to USB root
+4. **First boot from USB** — PreLoader will show "Failed to start loader":
+   - Press **OK** → HashTool opens
+   - Select **Enroll hash** → select **loader.efi** → confirm
+   - Select **Exit** → reboot
+   - This is **one-time only** — hash is saved in firmware
+5. **Boot from USB again** (F12 → select USB):
+   - hwid.efi runs automatically → spoofs all identifiers → boots Windows
+6. **In Windows**, run **PostBoot.exe** as Administrator (right-click → Run as admin)
+7. **Restart**, then install your game with a new account
+
+### Every Time After
+
+1. Boot from USB (F12 → select USB)
+2. hwid.efi runs → spoofs → boots Windows automatically
+3. Play your game
+
+PostBoot.exe only needs to run **once** — registry changes are permanent. EFI spoof needs to run **every boot** — changes are in-memory only.
+
+### Normal Gaming (Non-banned games)
+
+Boot normally without USB — no EFI spoof needed for games that don't require it.
+
+## USB Structure
+
+```
+USB_ROOT/
+├── EFI/
+│   └── Boot/
+│       ├── bootx64.efi      ← PreLoader (Microsoft-signed)
+│       ├── loader.efi        ← hwid.efi (signed, chainloads Windows)
+│       └── HashTool.efi      ← Hash enrollment tool (first boot only)
+├── hwid.efi                  ← Standalone copy (for manual use)
+├── PostBoot.exe              ← Registry spoofer (run once in Windows)
+└── check.bat                 ← Verification script (before/after comparison)
+```
+
+## BIOS Requirements
+
+- **Secure Boot**: ON (Standard Mode with factory keys)
+- **TPM**: ON (TPM 2.0)
+- **Boot Mode**: UEFI (not Legacy/CSM)
+
+The PreLoader is signed by Microsoft's UEFI CA, so it runs with Secure Boot in Standard Mode. On first USB boot, you enroll hwid.efi's hash via HashTool — this is stored in firmware permanently.
 
 ## Building
 
@@ -56,88 +106,74 @@ A Windows kernel-mode driver (KMDF) that hooks IRP dispatch functions to interce
 
 ```bash
 cd EFI-Spoofer
+mkdir build && cd build
 
 # Native Linux:
-sudo apt install gcc cmake make gnu-efi binutils libc6-dev
-mkdir build && cd build && cmake .. && make -j$(nproc)
+sudo apt install gcc cmake make gnu-efi sbsigntool openssl binutils
+cmake .. && make -j$(nproc)
 
 # Docker (cross-compile from macOS/Windows):
-docker build -t hwid-efi .
-docker create --name tmp hwid-efi
-docker cp tmp:/build/out/hwid.efi ./build/hwid.efi
-docker rm tmp
+docker run --rm --platform linux/amd64 \
+  -v "$(pwd)/..:/src" -w /src/build \
+  ubuntu:22.04 bash -c '
+    apt-get update && apt-get install -y cmake gcc make gnu-efi sbsigntool openssl binutils
+    cmake .. && make -j$(nproc)
+  '
 ```
 
-Output: `hwid.efi` (PE32+ EFI Application x86-64)
+Output: `hwid.efi`
+
+### Signing (for Secure Boot)
+
+```bash
+# Generate key pair (one-time)
+openssl req -new -x509 -newkey rsa:2048 -keyout MOK.key -out MOK.crt \
+  -nodes -days 3650 -subj "/CN=HWID Spoofer Signing Key/"
+openssl x509 -in MOK.crt -out MOK.der -outform DER
+
+# Sign EFI binary
+sbsign --key MOK.key --cert MOK.crt --output hwid-signed.efi hwid.efi
+```
+
+### PostBoot.exe (Windows with MSVC)
+
+```
+cl.exe /Fe:PostBoot.exe /O2 /W3 PostBoot\spoof.c advapi32.lib user32.lib
+```
 
 ### Kernel Driver (Windows with WDK)
 
 Requires Visual Studio 2022 + Windows Driver Kit (WDK).
 
 ```
-msbuild Kernel\Kernel.vcxproj /p:Configuration=Release /p:Platform=x64
+msbuild Kernel\Kernel.vcxproj /p:Configuration=Release /p:Platform=x64 /p:SignMode=Off
 ```
-
-Output: `Kernel.sys`
 
 ### CI/CD
 
-GitHub Actions builds both components automatically on push to `main`. Artifacts are downloadable from the Actions tab.
+GitHub Actions builds all components on push to `main`:
+- EFI spoofer (Docker cross-compile)
+- PostBoot.exe (MSVC on Windows)
+- Kernel driver (WDK on Windows)
+- Full package with USB_Ready folder
 
-## USB Setup
+## Verification
 
-1. Format a USB drive as **FAT32** (GPT or MBR)
-2. Create folder structure:
-   ```
-   USB_ROOT/
-   ├── EFI/
-   │   └── Boot/
-   │       └── bootx64.efi    ← UEFI Shell
-   └── hwid.efi               ← EFI Spoofer
-   ```
-3. Get `bootx64.efi` from the [EDK2 UEFI Shell release](https://github.com/tianocore/edk2/releases) (rename `Shell.efi` to `bootx64.efi`)
+Run `check.bat` in Windows **before and after** spoofing to compare values:
 
-## Usage
+```
+PostBoot\check.bat
+```
 
-### Pre-Boot (EFI)
-
-1. Insert USB drive
-2. Enter BIOS/UEFI settings (usually F2/F12/DEL at boot)
-3. **Disable Secure Boot** (required for unsigned EFI apps)
-4. Set USB as first boot device (or use boot menu)
-5. System boots into UEFI Shell
-6. Run the spoofer:
-   ```
-   fs0:\hwid.efi
-   ```
-   (if `fs0:` doesn't work, try `fs1:`, `fs2:`, etc.)
-7. Wait for all phases to complete
-8. Type `exit` to boot Windows normally
-
-### Post-Boot (Kernel Driver)
-
-> **Warning**: Loading unsigned kernel drivers requires test signing mode or a valid code signing certificate. Anti-cheat software (Vanguard, EAC, BattlEye) actively detects unsigned driver loading and IRP hooks.
-
-1. Enable test signing: `bcdedit /set testsigning on` (reboot required)
-2. Load driver via service manager or a manual loader
-3. Driver hooks are active until unloaded or system reboot
+Checks: SMBIOS (BIOS, System, Baseboard, Enclosure, CPU, Memory), NIC MAC, Disk serials, GPU, MachineGuid, HwProfileGuid, ProductId, InstallDate, BuildGUID, SQMClient, TPM registry.
 
 ## Limitations
 
-- **Disk serials**: EFI-level spoofing is best-effort. Windows re-reads from hardware controllers using its own ATA/NVMe drivers. The kernel driver provides more reliable disk serial spoofing via IRP hooks.
-- **NIC MAC**: Similar to disk — OS network drivers reinitialize NICs. Kernel driver hooks NDIS for persistent MAC spoofing.
-- **GPU**: Cannot be spoofed at EFI level. Requires kernel driver hook on the GPU driver (nvlddmkm for NVIDIA).
-- **TPM EK (Endorsement Key)**: The actual hardware key is burned into the TPM chip. EFI hooks can only modify what software reads back — if a program sends raw TPM commands bypassing the hooked protocol, it sees the real key.
-- **Secure Boot**: Must be disabled to run the EFI spoofer (it is unsigned).
-
-## Post-Boot Alternatives
-
-If the kernel driver approach is too risky (e.g., anti-cheat detection), consider these alternatives for post-boot spoofing:
-
-1. **Registry-based spoofing**: Modify `HKLM\SYSTEM\CurrentControlSet\Enum` entries and `HKLM\HARDWARE\DESCRIPTION` keys. Less thorough but no driver needed.
-2. **WMI provider replacement**: Replace WMI provider DLLs to return spoofed data. Works for software that reads hardware info via WMI (Win32_BaseBoard, Win32_DiskDrive, etc.).
-3. **Hypervisor-based**: Run Windows inside a thin hypervisor that intercepts hardware queries. More complex but harder to detect than IRP hooks.
-4. **DSE bypass + manual mapping**: Bypass Driver Signature Enforcement and manually map the driver into kernel memory without a service entry. Reduces some detection surface.
+- **Disk serials**: EFI-level is best-effort. Windows may re-read from hardware controllers. Kernel driver provides reliable IRP-hook-based disk serial spoofing.
+- **NIC MAC**: OS network drivers reinitialize NICs. PostBoot.exe handles registry-level MAC spoofing.
+- **GPU**: Cannot be spoofed at EFI level. Requires kernel driver hook on GPU driver.
+- **TPM hardware key**: The actual endorsement key is burned into TPM chip. PostBoot.exe spoofs registry-level TPM identifiers.
+- **EFI spoof is per-boot**: Must boot from USB every time — changes are in-memory only and lost on reboot.
 
 ## Project Structure
 
@@ -147,9 +183,10 @@ If the kernel driver approach is too risky (e.g., anti-cheat detection), conside
 │   ├── Dockerfile              Docker cross-compile environment
 │   ├── scripts/
 │   │   ├── build.sh            One-command build
-│   │   └── make_usb.sh         USB drive setup automation
+│   │   ├── make_usb.sh         USB drive setup automation
+│   │   └── sign_efi.sh         EFI signing for Secure Boot
 │   └── src/
-│       ├── main.c              Entry point (5 phases)
+│       ├── main.c              Entry point + Windows chainloader
 │       ├── general.h           Common includes
 │       ├── utils.c/h           xorshift64 RNG, random generators
 │       ├── finder.c/h          SMBIOS entry point discovery
@@ -159,16 +196,18 @@ If the kernel driver approach is too risky (e.g., anti-cheat detection), conside
 │       ├── nic.c/h             NIC MAC spoofing
 │       ├── disk.c/h            Disk identity spoofing
 │       ├── efivar.c/h          EFI variable randomization
-│       └── tpm.c/h             TPM identity spoofing
+│       └── tpm.c/h             TPM identity spoofing (disabled)
+├── PostBoot/
+│   ├── spoof.c                 Registry-based spoofer (standalone exe)
+│   └── check.bat               HWID verification script
 ├── Kernel/
 │   ├── Kernel.vcxproj          VS project for KMDF driver
 │   ├── Kernel.inf              Driver INF file
-│   ├── stdafx.h                Precompiled header + definitions
 │   ├── main.c                  Driver entry + all hook logic
 │   └── util.c/h                Pattern scanning, buffer ops
 └── .github/
     └── workflows/
-        └── build.yml           CI pipeline (EFI + Kernel + Package)
+        └── build.yml           CI pipeline (EFI + PostBoot + Kernel)
 ```
 
 ## License

@@ -1,0 +1,32 @@
+cmake_minimum_required(VERSION 3.16)
+
+set(CMAKE_CXX_COMPILER /usr/bin/g++)
+set(CMAKE_C_COMPILER /usr/bin/gcc)
+
+project(dse C)
+
+set(EFIBIN "dse.efi")
+
+include_directories(/usr/include/efi)
+include_directories(/usr/include/efi/x86_64)
+include_directories(/usr/include/efi/protocol)
+
+link_directories(/usr/lib)
+
+set(COMMONFLAGS "-DGNU_EFI_USE_MS_ABI -fno-stack-protector -fpic -fshort-wchar -mno-red-zone -Wall -Wextra -O2")
+set(LDFLAGS "-Wl,-nostdlib -Wl,-znocombreloc -Wl,-T,/usr/lib/elf_x86_64_efi.lds -Wl,-shared -Wl,-Bsymbolic,/usr/lib/crt0-efi-x86_64.o -Wl,-lefi -Wl,-lgnuefi")
+
+set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} --std=c11 ${COMMONFLAGS}")
+
+file(GLOB_RECURSE sourcefiles
+    "src/*.h"
+    "src/*.c"
+)
+
+add_library(dse SHARED ${sourcefiles})
+target_link_libraries(dse ${LDFLAGS})
+
+add_custom_command(
+    TARGET dse POST_BUILD
+    COMMAND ${CMAKE_OBJCOPY} -j .text -j .sdata -j .data -j .rodata -j .dynamic -j .dynsym -j .rel -j .rela -j .reloc --target=efi-app-x86_64 libdse.so ${EFIBIN}
+)

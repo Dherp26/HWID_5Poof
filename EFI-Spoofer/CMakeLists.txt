@@ -28,5 +28,5 @@ target_link_libraries(hwid ${LDFLAGS})
 
 add_custom_command(
     TARGET hwid POST_BUILD
-    COMMAND ${CMAKE_OBJCOPY} -j .text -j .sdata -j .data -j .dynamic -j .dynsym -j .rel -j .rela -j .reloc --target=efi-app-x86_64 libhwid.so ${EFIBIN}
+    COMMAND ${CMAKE_OBJCOPY} -j .text -j .sdata -j .data -j .rodata -j .dynamic -j .dynsym -j .rel -j .rela -j .reloc --target=efi-app-x86_64 libhwid.so ${EFIBIN}
 )

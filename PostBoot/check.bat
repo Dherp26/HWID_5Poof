@@ -2,7 +2,7 @@
 title HWID Spoof Checker
 echo.
 echo  ========================================
-echo       HWID Spoof Checker v1.0
+echo       HWID Spoof Checker v2.0
 echo       Run BEFORE and AFTER spoofing
 echo  ========================================
 echo.
@@ -67,10 +67,31 @@ echo == Registry: SQMClient ==
 reg query "HKLM\SOFTWARE\Microsoft\SQMClient" /v MachineId 2>nul
 echo.
 
-echo == Registry: TPM ==
+echo == Registry: ComputerHardwareId ==
+reg query "HKLM\SYSTEM\CurrentControlSet\Control\SystemInformation" /v ComputerHardwareId 2>nul
+echo.
+
+echo == Registry: ComputerName ==
+reg query "HKLM\SYSTEM\CurrentControlSet\Control\ComputerName\ComputerName" /v ComputerName 2>nul
+echo.
+
+echo == Registry: SusClientId ==
+reg query "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate" /v SusClientId 2>nul
+echo.
+
+echo == Registry: HardwareConfig ==
+reg query "HKLM\SYSTEM\HardwareConfig" /v LastConfig 2>nul
+echo.
+
+echo == Registry: WMI Security ==
+reg query "HKLM\SYSTEM\CurrentControlSet\Control\WMI\Security" /v 671a8285-4edb-4cae-99fe-69a15c48c0bc 2>nul
+echo.
+
+echo == TPM Status ==
+echo (Clear TPM from BIOS or Windows Settings before spoofing)
+powershell -NoProfile -Command "Get-Tpm | Select-Object TpmPresent,TpmReady,TpmEnabled" 2>nul
 reg query "HKLM\SYSTEM\CurrentControlSet\Services\TPM\WMI" /v WindowsAIKHash 2>nul
 reg query "HKLM\SOFTWARE\Microsoft\Tpm" /v OwnerAuthFull 2>nul
-reg query "HKLM\SOFTWARE\Microsoft\Tpm" /v Spec 2>nul
 echo.
 
 echo  ========================================

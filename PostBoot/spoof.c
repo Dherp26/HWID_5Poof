@@ -177,6 +177,81 @@ static void SpoofSQMClient(void) {
     }
 }
 
+static void SpoofComputerHardwareId(void) {
+    HKEY hKey;
+    if (RegOpenKeyExA(HKEY_LOCAL_MACHINE,
+            "SYSTEM\\CurrentControlSet\\Control\\SystemInformation",
+            0, KEY_WRITE, &hKey) == ERROR_SUCCESS) {
+        char guid[39];
+        FormatGUID(guid, sizeof(guid));
+        if (RegSetValueExA(hKey, "ComputerHardwareId", 0, REG_SZ, (LPBYTE)guid, (DWORD)strlen(guid) + 1) == ERROR_SUCCESS)
+            printf("[DONE] ComputerHWID     -> %s\n", guid);
+        RegCloseKey(hKey);
+    }
+}
+
+static void SpoofComputerName(void) {
+    char name[16];
+    const char chars[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    _snprintf(name, sizeof(name), "DESKTOP-");
+    for (int i = 8; i < 15; i++)
+        name[i] = chars[rand() % (sizeof(chars) - 1)];
+    name[15] = '\0';
+
+    HKEY hKey;
+    if (RegOpenKeyExA(HKEY_LOCAL_MACHINE,
+            "SYSTEM\\CurrentControlSet\\Control\\ComputerName\\ComputerName",
+            0, KEY_WRITE, &hKey) == ERROR_SUCCESS) {
+        if (RegSetValueExA(hKey, "ComputerName", 0, REG_SZ, (LPBYTE)name, (DWORD)strlen(name) + 1) == ERROR_SUCCESS)
+            printf("[DONE] ComputerName      -> %s\n", name);
+        RegCloseKey(hKey);
+    }
+    if (RegOpenKeyExA(HKEY_LOCAL_MACHINE,
+            "SYSTEM\\CurrentControlSet\\Control\\ComputerName\\ActiveComputerName",
+            0, KEY_WRITE, &hKey) == ERROR_SUCCESS) {
+        RegSetValueExA(hKey, "ComputerName", 0, REG_SZ, (LPBYTE)name, (DWORD)strlen(name) + 1);
+        RegCloseKey(hKey);
+    }
+}
+
+static void SpoofSusClientId(void) {
+    HKEY hKey;
+    if (RegOpenKeyExA(HKEY_LOCAL_MACHINE,
+            "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WindowsUpdate",
+            0, KEY_WRITE, &hKey) == ERROR_SUCCESS) {
+        char guid[39];
+        FormatGUID(guid, sizeof(guid));
+        if (RegSetValueExA(hKey, "SusClientId", 0, REG_SZ, (LPBYTE)guid, (DWORD)strlen(guid) + 1) == ERROR_SUCCESS)
+            printf("[DONE] SusClientId       -> %s\n", guid);
+        RegCloseKey(hKey);
+    }
+}
+
+static void SpoofWMISecurity(void) {
+    HKEY hKey;
+    if (RegOpenKeyExA(HKEY_LOCAL_MACHINE,
+            "SYSTEM\\CurrentControlSet\\Control\\WMI\\Security",
+            0, KEY_WRITE, &hKey) == ERROR_SUCCESS) {
+        char guid[39];
+        FormatGUID(guid, sizeof(guid));
+        RegSetValueExA(hKey, "671a8285-4edb-4cae-99fe-69a15c48c0bc", 0, REG_SZ, (LPBYTE)guid, (DWORD)strlen(guid) + 1);
+        printf("[DONE] WMI Security      -> spoofed\n");
+        RegCloseKey(hKey);
+    }
+}
+
+static void SpoofHardwareConfig(void) {
+    HKEY hKey;
+    if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, "SYSTEM\\HardwareConfig",
+            0, KEY_WRITE, &hKey) == ERROR_SUCCESS) {
+        char guid[39];
+        FormatGUID(guid, sizeof(guid));
+        if (RegSetValueExA(hKey, "LastConfig", 0, REG_SZ, (LPBYTE)guid, (DWORD)strlen(guid) + 1) == ERROR_SUCCESS)
+            printf("[DONE] HardwareConfig    -> %s\n", guid);
+        RegCloseKey(hKey);
+    }
+}
+
 static void SpoofTPMRegistry(void) {
     HKEY hKey;
     if (RegOpenKeyExA(HKEY_LOCAL_MACHINE,
@@ -213,11 +288,11 @@ static void RestartAdapters(void) {
 }
 
 int main(void) {
-    SetConsoleTitleA("HWID Post-Boot Spoofer v1.0");
+    SetConsoleTitleA("HWID Post-Boot Spoofer v2.0");
 
     printf("\n");
     printf("  ========================================\n");
-    printf("       HWID Post-Boot Spoofer v1.0       \n");
+    printf("       HWID Post-Boot Spoofer v2.0       \n");
     printf("       No driver needed - Registry only   \n");
     printf("  ========================================\n\n");
 
@@ -241,19 +316,32 @@ int main(void) {
     SpoofInstallDate();
     SpoofEditionId();
     SpoofSQMClient();
+    SpoofComputerHardwareId();
+    SpoofComputerName();
+    SpoofSusClientId();
+    SpoofWMISecurity();
+    SpoofHardwareConfig();
     printf("\n");
 
-    printf("== Phase 3: TPM (Registry) ==\n");
-    SpoofTPMRegistry();
+    printf("== Phase 3: TPM ==\n");
+    printf("[SKIP] TPM spoof disabled (clear TPM from BIOS/Windows instead)\n");
+    printf("[INFO] Settings > Device Security > Security Processor > Clear TPM\n");
     printf("\n");
 
     printf("== Phase 4: Apply Changes ==\n");
     if (macs > 0)
         RestartAdapters();
+    printf("[INFO] Flushing network state...\n");
+    system("ipconfig /release >nul 2>&1");
+    system("ipconfig /flushdns >nul 2>&1");
+    system("netsh winsock reset >nul 2>&1");
+    system("netsh int ip reset >nul 2>&1");
+    system("ipconfig /renew >nul 2>&1");
+    printf("[DONE] Network state flushed\n");
     printf("\n");
 
     printf("  ========================================\n");
-    printf("       SPOOF COMPLETE                     \n");
+    printf("       SPOOF COMPLETE (v2.0)              \n");
     printf("  ----------------------------------------\n");
     printf("       MAC Addresses : %d adapter(s)      \n", macs);
     printf("       MachineGuid   : Randomized         \n");
@@ -262,7 +350,13 @@ int main(void) {
     printf("       InstallDate   : Randomized         \n");
     printf("       BuildGUID     : Randomized         \n");
     printf("       SQMClient ID  : Randomized         \n");
-    printf("       TPM Registry  : Randomized         \n");
+    printf("       ComputerHWID  : Randomized         \n");
+    printf("       ComputerName  : Randomized         \n");
+    printf("       SusClientId   : Randomized         \n");
+    printf("       WMI Security  : Randomized         \n");
+    printf("       HardwareConfig: Randomized         \n");
+    printf("       Network       : Flushed            \n");
+    printf("       TPM           : Clear from BIOS    \n");
     printf("  ========================================\n");
     printf("       Restart PC to fully apply changes  \n");
     printf("  ========================================\n\n");

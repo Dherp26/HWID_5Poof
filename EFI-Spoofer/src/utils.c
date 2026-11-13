@@ -54,3 +54,18 @@ void RandomBytes(RNG_STATE *rng, UINT8 *buf, int len)
     for (int i = 0; i < len; i++)
         buf[i] = (UINT8)(RngNext(rng) & 0xFF);
 }
+
+void RandomDigits(RNG_STATE *rng, char *buf, int len)
+{
+    for (int i = 0; i < len; i++)
+        buf[i] = '0' + (RngNext(rng) % 10);
+    buf[len] = '\0';
+}
+
+void RandomUpperHex(RNG_STATE *rng, char *buf, int len)
+{
+    static const char hex[] = "0123456789ABCDEF";
+    for (int i = 0; i < len; i++)
+        buf[i] = hex[RngNext(rng) % 16];
+    buf[len] = '\0';
+}
