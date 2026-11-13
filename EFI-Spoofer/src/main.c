@@ -4,7 +4,6 @@
 #include "utils.h"
 #include "nic.h"
 #include "disk.h"
-#include "efivar.h"
 #include "tpm.h"
 #include "hooks.h"
 
@@ -151,10 +150,7 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
     Print(L"\n====== Phase 3: Disk Identity ======\n");
     SpoofDiskIdentity(&rng);
 
-    Print(L"\n====== Phase 4: EFI Variables ======\n");
-    SpoofEfiVariables(&rng);
-
-    Print(L"\n====== Phase 5: Kernel Hooks Setup ======\n");
+    Print(L"\n====== Phase 4: Kernel Hooks Setup ======\n");
 
     /* Hook ExitBootServices to find ntoskrnl + IopLoadDriver */
     OrigExitBootServices = BS->ExitBootServices;
@@ -176,7 +172,7 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
 
     Print(L"[INFO] Disk+NIC+SMBIOS kernel hooks will activate during boot\n");
 
-    Print(L"\n====== Phase 6: Integrity Fix ======\n");
+    Print(L"\n====== Phase 5: Integrity Fix ======\n");
     RecalcSystemTableCrc(SystemTable);
     Print(L"[DONE] EFI System Table CRC32 recalculated\n");
 
@@ -187,7 +183,6 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
     Print(L"  SMBIOS   : %s (EFI random serials)\n", smbiosEntry ? L"OK" : L"FAIL");
     Print(L"  NIC      : EFI + kernel hook\n");
     Print(L"  Disk     : EFI + kernel hook\n");
-    Print(L"  EFI Var  : Spoofed\n");
     Print(L"  Kernel   : IopLoadDriver hook armed\n");
     Print(L"  SecBoot  : ON (PreLoader+HashTool)\n");
     Print(L"  ========================================\n");
