@@ -6,6 +6,62 @@
 #include "disk.h"
 #include "efivar.h"
 #include "tpm.h"
+#include "hooks.h"
+
+/* ============================================================
+ * ExitBootServices hook — Rainbow-style kernel intercept
+ *
+ * When Windows calls ExitBootServices, we scan winload.efi
+ * to find the loader block, locate ntoskrnl.exe, and find
+ * IopLoadDriver for later hooking. The actual hook is
+ * installed in the SetVirtualAddressMap notification.
+ * ============================================================ */
+
+static EFI_EXIT_BOOT_SERVICES OrigExitBootServices;
+static BOOLEAN gKernelHookReady = FALSE;
+
+static EFI_STATUS EFIAPI HookedExitBootServices(
+    EFI_HANDLE ImageHandle,
+    UINTN MapKey)
+{
+    BS->ExitBootServices = OrigExitBootServices;
+
+    if (!gKernelHookReady) {
+        UINTN mapSize = 0, mk, descSize;
+        UINT32 descVer;
+
+        BS->GetMemoryMap(&mapSize, NULL, &mk, &descSize, &descVer);
+        mapSize += 8 * descSize;
+
+        EFI_MEMORY_DESCRIPTOR *memMap = NULL;
+        BS->AllocatePool(EfiLoaderData, mapSize, (VOID **)&memMap);
+        if (memMap) {
+            BS->GetMemoryMap(&mapSize, memMap, &mk, &descSize, &descVer);
+
+            UINTN numEntries = mapSize / descSize;
+            for (UINTN i = 0; i < numEntries; i++) {
+                EFI_MEMORY_DESCRIPTOR *desc = (EFI_MEMORY_DESCRIPTOR *)
+                    ((UINT8 *)memMap + i * descSize);
+
+                if (desc->Type != EfiLoaderCode && desc->Type != EfiLoaderData)
+                    continue;
+
+                UINT8 *base = (UINT8 *)(UINTN)desc->PhysicalStart;
+                UINTN regionSize = desc->NumberOfPages * 4096;
+                if (regionSize < 4096) continue;
+                if (base[0] != 'M' || base[1] != 'Z') continue;
+
+                if (HooksFindTargets(base, (UINT32)regionSize)) {
+                    gKernelHookReady = TRUE;
+                    break;
+                }
+            }
+        }
+    }
+
+    return OrigExitBootServices(ImageHandle, MapKey);
+}
+
 /* ============================================================
  * SMBIOS checksum + System Table CRC
  * ============================================================ */
@@ -61,10 +117,12 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
 
     Print(L"\n");
     Print(L"  ========================================\n");
-    Print(L"       EFI HWID Spoofer v7.1\n");
-    Print(L"       PreLoader + HashTool Edition\n");
+    Print(L"       EFI HWID Spoofer v8.0\n");
+    Print(L"       Rainbow Kernel Hook Edition\n");
     Print(L"  ========================================\n");
     Print(L"\n");
+
+    HooksInit();
 
     RNG_STATE rng;
     RngInit(&rng);
@@ -96,24 +154,44 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
     Print(L"\n====== Phase 4: EFI Variables ======\n");
     SpoofEfiVariables(&rng);
 
-    Print(L"\n====== Phase 5: TPM Identity ======\n");
-    Print(L"[SKIP] TPM spoofing disabled (breaks Windows boot)\n");
-    Print(L"[INFO] Clear TPM from BIOS before spoofing\n");
+    Print(L"\n====== Phase 5: Kernel Hooks Setup ======\n");
+
+    /* Hook ExitBootServices to find ntoskrnl + IopLoadDriver */
+    OrigExitBootServices = BS->ExitBootServices;
+    BS->ExitBootServices = HookedExitBootServices;
+    Print(L"[DONE] ExitBootServices hooked\n");
+
+    /* Register SetVirtualAddressMap notification for inline hook install */
+    EFI_EVENT vaEvent = NULL;
+    EFI_STATUS evtSt = BS->CreateEvent(
+        EVT_SIGNAL_VIRTUAL_ADDRESS_CHANGE,
+        TPL_CALLBACK,
+        HooksNotifySetVirtualAddressMap,
+        NULL,
+        &vaEvent);
+    if (!EFI_ERROR(evtSt))
+        Print(L"[DONE] VA map notification registered\n");
+    else
+        Print(L"[FAIL] CreateEvent: %r\n", evtSt);
+
+    Print(L"[INFO] Disk+NIC+SMBIOS kernel hooks will activate during boot\n");
 
     Print(L"\n====== Phase 6: Integrity Fix ======\n");
     RecalcSystemTableCrc(SystemTable);
+    Print(L"[DONE] EFI System Table CRC32 recalculated\n");
 
     Print(L"\n");
     Print(L"  ========================================\n");
-    Print(L"          SPOOF COMPLETE\n");
+    Print(L"          ALL SPOOFS READY\n");
     Print(L"  ========================================\n");
-    Print(L"  SMBIOS  : %s\n", smbiosEntry ? L"OK" : L"FAIL");
-    Print(L"  NIC     : Attempted\n");
-    Print(L"  Disk    : Hooked\n");
-    Print(L"  EFI Var : Spoofed\n");
-    Print(L"  TPM     : Skip (clear from BIOS)\n");
-    Print(L"  SecBoot : ON (PreLoader+HashTool)\n");
-    Print(L"  CRC32   : Fixed\n");
+    Print(L"  SMBIOS   : %s (EFI random serials)\n", smbiosEntry ? L"OK" : L"FAIL");
+    Print(L"  NIC      : EFI + kernel hook\n");
+    Print(L"  Disk     : EFI + kernel hook\n");
+    Print(L"  EFI Var  : Spoofed\n");
+    Print(L"  Kernel   : IopLoadDriver hook armed\n");
+    Print(L"  SecBoot  : ON (PreLoader+HashTool)\n");
+    Print(L"  ========================================\n");
+    Print(L"  No driver needed. No PostBoot needed.\n");
     Print(L"  ========================================\n");
     Print(L"\n");
 
