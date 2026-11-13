@@ -6,195 +6,6 @@
 #include "disk.h"
 #include "efivar.h"
 #include "tpm.h"
-#include "pe.h"
-
-/* ============================================================
- * DSE Bypass — ExitBootServices hook to patch g_CiOptions
- * ============================================================ */
-
-static EFI_EXIT_BOOT_SERVICES OrigExitBootServices;
-static BOOLEAN gDsePatched = FALSE;
-
-static int CmpAscii(const char *a, const char *b, UINTN n)
-{
-    for (UINTN i = 0; i < n; i++) {
-        if (a[i] != b[i]) return (int)a[i] - (int)b[i];
-        if (a[i] == 0) return 0;
-    }
-    return 0;
-}
-
-static UINTN LenAscii(const char *s)
-{
-    UINTN n = 0;
-    while (s[n]) n++;
-    return n;
-}
-
-static BOOLEAN IsPE64(UINT8 *base, UINTN regionSize)
-{
-    if (regionSize < 4096) return FALSE;
-    if (base[0] != 'M' || base[1] != 'Z') return FALSE;
-    PE_DOS_HDR *dos = (PE_DOS_HDR *)base;
-    if (dos->e_lfanew == 0 || dos->e_lfanew > regionSize - sizeof(PE_NT_HDRS64))
-        return FALSE;
-    PE_NT_HDRS64 *nt = (PE_NT_HDRS64 *)(base + dos->e_lfanew);
-    if (nt->Signature != PE_NT_MAGIC) return FALSE;
-    if (nt->OptionalHeader.Magic != PE_OPT64_MAGIC) return FALSE;
-    return TRUE;
-}
-
-static PE_NT_HDRS64 *GetNtHdrs(UINT8 *base)
-{
-    PE_DOS_HDR *dos = (PE_DOS_HDR *)base;
-    return (PE_NT_HDRS64 *)(base + dos->e_lfanew);
-}
-
-static BOOLEAN HasExport(UINT8 *base, UINTN imgSize, const char *name)
-{
-    PE_NT_HDRS64 *nt = GetNtHdrs(base);
-    if (nt->OptionalHeader.NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_EXPORT)
-        return FALSE;
-
-    PE_DATA_DIR *expDir = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
-    if (expDir->VirtualAddress == 0 || expDir->Size == 0)
-        return FALSE;
-    if (expDir->VirtualAddress + expDir->Size > imgSize)
-        return FALSE;
-
-    PE_EXPORT_DIR *exp = (PE_EXPORT_DIR *)(base + expDir->VirtualAddress);
-    if (exp->AddressOfNames == 0 || exp->NumberOfNames == 0)
-        return FALSE;
-    if (exp->AddressOfNames > imgSize)
-        return FALSE;
-
-    UINT32 *names = (UINT32 *)(base + exp->AddressOfNames);
-    UINTN nameLen = LenAscii(name);
-
-    for (UINT32 i = 0; i < exp->NumberOfNames && i < 4096; i++) {
-        if (names[i] == 0 || names[i] >= imgSize)
-            continue;
-        char *expName = (char *)(base + names[i]);
-        if (CmpAscii(expName, name, nameLen + 1) == 0)
-            return TRUE;
-    }
-    return FALSE;
-}
-
-static UINT32 GetExportRva(UINT8 *base, UINTN imgSize, const char *name)
-{
-    PE_NT_HDRS64 *nt = GetNtHdrs(base);
-    PE_DATA_DIR *expDir = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
-    PE_EXPORT_DIR *exp = (PE_EXPORT_DIR *)(base + expDir->VirtualAddress);
-
-    UINT32 *names = (UINT32 *)(base + exp->AddressOfNames);
-    UINT16 *ordinals = (UINT16 *)(base + exp->AddressOfNameOrdinals);
-    UINT32 *funcs = (UINT32 *)(base + exp->AddressOfFunctions);
-    UINTN nameLen = LenAscii(name);
-
-    for (UINT32 i = 0; i < exp->NumberOfNames && i < 4096; i++) {
-        if (names[i] == 0 || names[i] >= imgSize)
-            continue;
-        char *expName = (char *)(base + names[i]);
-        if (CmpAscii(expName, name, nameLen + 1) == 0) {
-            UINT16 ord = ordinals[i];
-            if (ord < exp->NumberOfFunctions)
-                return funcs[ord];
-        }
-    }
-    return 0;
-}
-
-static BOOLEAN PatchCiOptions(UINT8 *ciBase, UINTN ciSize)
-{
-    UINT32 ciInitRva = GetExportRva(ciBase, ciSize, "CiInitialize");
-    if (ciInitRva == 0 || ciInitRva >= ciSize)
-        return FALSE;
-
-    UINT8 *ciInit = ciBase + ciInitRva;
-
-    UINTN scanLengths[] = { 512, 2048 };
-    for (int pass = 0; pass < 2; pass++) {
-        UINTN scanLen = scanLengths[pass];
-        if (ciInitRva + scanLen > ciSize)
-            scanLen = ciSize - ciInitRva;
-
-        for (UINTN i = 0; i + 6 <= scanLen; i++) {
-            if (ciInit[i] == 0x89 && (ciInit[i+1] == 0x0D || ciInit[i+1] == 0x05)) {
-                INT32 disp = *(INT32 *)(ciInit + i + 2);
-                UINT8 *target = ciInit + i + 6 + disp;
-
-                if (target >= ciBase && target + 4 <= ciBase + ciSize) {
-                    UINT32 *pCiOptions = (UINT32 *)target;
-                    *pCiOptions = 0;
-                    return TRUE;
-                }
-            }
-        }
-    }
-    return FALSE;
-}
-
-static void ScanAndPatchDse(void)
-{
-    UINTN mapSize = 0, mapKey, descSize;
-    UINT32 descVer;
-    EFI_MEMORY_DESCRIPTOR *memMap = NULL;
-
-    EFI_STATUS st = BS->GetMemoryMap(&mapSize, NULL, &mapKey, &descSize, &descVer);
-    if (st != EFI_BUFFER_TOO_SMALL)
-        return;
-
-    mapSize += 8 * descSize;
-    st = BS->AllocatePool(EfiLoaderData, mapSize, (VOID **)&memMap);
-    if (EFI_ERROR(st) || !memMap)
-        return;
-
-    st = BS->GetMemoryMap(&mapSize, memMap, &mapKey, &descSize, &descVer);
-    if (EFI_ERROR(st))
-        return;
-
-    UINTN numEntries = mapSize / descSize;
-    for (UINTN i = 0; i < numEntries; i++) {
-        EFI_MEMORY_DESCRIPTOR *desc = (EFI_MEMORY_DESCRIPTOR *)((UINT8 *)memMap + i * descSize);
-
-        if (desc->Type != EfiLoaderData && desc->Type != EfiLoaderCode &&
-            desc->Type != EfiBootServicesData && desc->Type != EfiBootServicesCode)
-            continue;
-
-        UINT8 *base = (UINT8 *)(UINTN)desc->PhysicalStart;
-        UINTN regionSize = desc->NumberOfPages * 4096;
-
-        if (!IsPE64(base, regionSize))
-            continue;
-
-        PE_NT_HDRS64 *nt = GetNtHdrs(base);
-        UINTN imgSize = nt->OptionalHeader.SizeOfImage;
-        if (imgSize > regionSize)
-            imgSize = regionSize;
-
-        if (!HasExport(base, imgSize, "CiInitialize"))
-            continue;
-
-        if (PatchCiOptions(base, imgSize)) {
-            gDsePatched = TRUE;
-            return;
-        }
-    }
-}
-
-static EFI_STATUS EFIAPI HookedExitBootServices(
-    EFI_HANDLE ImageHandle,
-    UINTN MapKey)
-{
-    BS->ExitBootServices = OrigExitBootServices;
-
-    if (!gDsePatched)
-        ScanAndPatchDse();
-
-    return OrigExitBootServices(ImageHandle, MapKey);
-}
-
 /* ============================================================
  * SMBIOS checksum + System Table CRC
  * ============================================================ */
@@ -250,8 +61,8 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
 
     Print(L"\n");
     Print(L"  ========================================\n");
-    Print(L"       EFI HWID Spoofer v7.0\n");
-    Print(L"       PreLoader + DSE Bypass Edition\n");
+    Print(L"       EFI HWID Spoofer v7.1\n");
+    Print(L"       PreLoader + HashTool Edition\n");
     Print(L"  ========================================\n");
     Print(L"\n");
 
@@ -289,33 +100,24 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
     Print(L"[SKIP] TPM spoofing disabled (breaks Windows boot)\n");
     Print(L"[INFO] Clear TPM from BIOS before spoofing\n");
 
-    Print(L"\n====== Phase 6: DSE Bypass Hook ======\n");
-    OrigExitBootServices = BS->ExitBootServices;
-    BS->ExitBootServices = HookedExitBootServices;
-    Print(L"[DONE] ExitBootServices hooked\n");
-    Print(L"[INFO] g_CiOptions will be patched during Windows boot\n");
-
-    Print(L"\n====== Phase 7: Integrity Fix ======\n");
+    Print(L"\n====== Phase 6: Integrity Fix ======\n");
     RecalcSystemTableCrc(SystemTable);
-    Print(L"[DONE] EFI System Table CRC32 recalculated\n");
 
     Print(L"\n");
     Print(L"  ========================================\n");
-    Print(L"          SPOOF + DSE BYPASS READY\n");
+    Print(L"          SPOOF COMPLETE\n");
     Print(L"  ========================================\n");
     Print(L"  SMBIOS  : %s\n", smbiosEntry ? L"OK" : L"FAIL");
     Print(L"  NIC     : Attempted\n");
     Print(L"  Disk    : Hooked\n");
     Print(L"  EFI Var : Spoofed\n");
     Print(L"  TPM     : Skip (clear from BIOS)\n");
-    Print(L"  DSE     : Hooked (patch on boot)\n");
     Print(L"  SecBoot : ON (PreLoader+HashTool)\n");
     Print(L"  CRC32   : Fixed\n");
     Print(L"  ========================================\n");
     Print(L"\n");
 
     Print(L">> Press any key to boot Windows...\n");
-    Print(L">> After Windows: run loader.exe Kernel.sys\n");
     {
         UINTN idx = 0;
         EFI_INPUT_KEY key;
@@ -360,7 +162,7 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
                     EFI_STATUS st = BS->LoadImage(TRUE, ImageHandle, devPath, NULL, 0, &imgHandle);
                     if (!EFI_ERROR(st))
                     {
-                        Print(L"[BOOT] Starting Windows (DSE will be patched)...\n");
+                        Print(L"[BOOT] Starting Windows...\n");
                         if (handles) BS->FreePool(handles);
                         BS->FreePool(devPath);
                         return BS->StartImage(imgHandle, NULL, NULL);
