@@ -71,6 +71,18 @@ NTSYSAPI NTSTATUS NTAPI ZwQuerySystemInformation(
     ULONG SystemInformationLength,
     PULONG ReturnLength);
 
+NTSYSAPI NTSTATUS NTAPI ZwFsControlFile(
+    HANDLE FileHandle,
+    HANDLE Event,
+    PIO_APC_ROUTINE ApcRoutine,
+    PVOID ApcContext,
+    PIO_STATUS_BLOCK IoStatusBlock,
+    ULONG FsControlCode,
+    PVOID InputBuffer,
+    ULONG InputBufferLength,
+    PVOID OutputBuffer,
+    ULONG OutputBufferLength);
+
 /* ================================================================
  *  Structures
  * ================================================================ */
@@ -98,6 +110,8 @@ typedef struct _STORAGE_DEVICE_DESCRIPTOR {
     UCHAR RawDeviceProperties[1];
 } STORAGE_DEVICE_DESCRIPTOR, *PSTORAGE_DEVICE_DESCRIPTOR;
 
+#ifndef _SYSTEM_FIRMWARE_TABLE_INFORMATION_DEFINED
+#define _SYSTEM_FIRMWARE_TABLE_INFORMATION_DEFINED
 typedef struct _SYSTEM_FIRMWARE_TABLE_INFORMATION {
     ULONG ProviderSignature;
     ULONG Action;
@@ -105,6 +119,7 @@ typedef struct _SYSTEM_FIRMWARE_TABLE_INFORMATION {
     ULONG TableBufferLength;
     UCHAR TableBuffer[1];
 } SYSTEM_FIRMWARE_TABLE_INFORMATION, *PSYSTEM_FIRMWARE_TABLE_INFORMATION;
+#endif
 
 /* TPM2 PCR_Read command/response structures */
 typedef struct _TPM2_PCR_READ_CMD {
