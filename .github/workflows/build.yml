@@ -15,18 +15,20 @@ jobs:
       - name: Install dependencies
         run: sudo apt-get update && sudo apt-get install -y gcc libc6-dev cmake make gnu-efi binutils
 
-      - name: Build EFI Spoofer (hwid.efi)
+      - name: Build EFI Spoofer
         run: |
           cd EFI-Spoofer
           mkdir -p build && cd build
           cmake ..
           make -j$(nproc)
           echo "=== EFI Spoofer ==="
-          file hwid.efi
-          ls -la hwid.efi
+          ls -la *.efi
 
-      - name: Upload hwid.efi
+      - name: Upload EFI artifacts
         uses: actions/upload-artifact@v4
         with:
           name: hwid-spoofer-release
-          path: EFI-Spoofer/build/hwid.efi
+          path: |
+            EFI-Spoofer/build/hwid.efi
+            EFI-Spoofer/build/hwid_rt.efi
+            EFI-Spoofer/build/loader.efi
