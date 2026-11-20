@@ -177,20 +177,12 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
     if (EFI_ERROR(st)) {
         Print(L"\n[FAIL] Could not load runtime driver: %r\n", st);
         Print(L"[INFO] Make sure hwid_rt.efi is in EFI\\BOOT\\ on the USB\n\n");
-        Print(L">> Press any key to continue to Windows (unprotected)...\n");
-        UINTN idx = 0;
-        EFI_INPUT_KEY key;
-        BS->WaitForEvent(1, &ST->ConIn->WaitForKey, &idx);
-        ST->ConIn->ReadKeyStroke(ST->ConIn, &key);
+        Print(L"[WARN] Continuing to Windows without protection...\n");
+        BS->Stall(2000000); /* 2 second pause to show error */
     }
 
-    Print(L"\n>> Press any key to boot Windows...\n");
-    {
-        UINTN idx = 0;
-        EFI_INPUT_KEY key;
-        BS->WaitForEvent(1, &ST->ConIn->WaitForKey, &idx);
-        ST->ConIn->ReadKeyStroke(ST->ConIn, &key);
-    }
+    Print(L"\n>> Booting Windows...\n");
+    BS->Stall(1000000); /* 1 second pause to show status */
 
     st = ChainLoadWindows(ImageHandle);
     if (EFI_ERROR(st)) {
