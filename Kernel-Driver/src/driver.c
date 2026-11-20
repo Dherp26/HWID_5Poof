@@ -110,16 +110,18 @@ typedef struct _STORAGE_DEVICE_DESCRIPTOR {
     UCHAR RawDeviceProperties[1];
 } STORAGE_DEVICE_DESCRIPTOR, *PSTORAGE_DEVICE_DESCRIPTOR;
 
-#ifndef _SYSTEM_FIRMWARE_TABLE_INFORMATION_DEFINED
-#define _SYSTEM_FIRMWARE_TABLE_INFORMATION_DEFINED
-typedef struct _SYSTEM_FIRMWARE_TABLE_INFORMATION {
+/*
+ * SYSTEM_FIRMWARE_TABLE_INFORMATION is defined in the WDK's
+ * ntddk.h / wdm.h, so we just use a local struct with a
+ * different name to avoid redefinition conflicts.
+ */
+typedef struct _HWID_FW_TABLE_INFO {
     ULONG ProviderSignature;
     ULONG Action;
     ULONG TableID;
     ULONG TableBufferLength;
     UCHAR TableBuffer[1];
-} SYSTEM_FIRMWARE_TABLE_INFORMATION, *PSYSTEM_FIRMWARE_TABLE_INFORMATION;
-#endif
+} HWID_FW_TABLE_INFO, *PHWID_FW_TABLE_INFO;
 
 /* TPM2 PCR_Read command/response structures */
 typedef struct _TPM2_PCR_READ_CMD {
@@ -985,8 +987,8 @@ static NTSTATUS NTAPI HookedNtQuerySystemInformation(
         SystemInformation && g_SpoofSmbios) {
 
         __try {
-            PSYSTEM_FIRMWARE_TABLE_INFORMATION info =
-                (PSYSTEM_FIRMWARE_TABLE_INFORMATION)SystemInformation;
+            PHWID_FW_TABLE_INFO info =
+                (PHWID_FW_TABLE_INFO)SystemInformation;
 
             /* RSMB = Raw SMBIOS (0x52534D42) */
             if (info->ProviderSignature == 'RSMB' || info->ProviderSignature == 0x52534D42) {
