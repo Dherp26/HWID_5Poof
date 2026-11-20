@@ -23,3 +23,13 @@ build/
 *.VC.db
 .vs/
 .vscode/
+
+# Private keys
+*.key
+*.pem
+
+# System DLLs
+*.dll
+
+# Batondrop exploits / ISOs
+EFI-Spoofer/batondrop/

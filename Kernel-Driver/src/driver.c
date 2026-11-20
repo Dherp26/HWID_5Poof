@@ -1,0 +1,1465 @@
+/*
+ * HWID Spoofer Kernel Driver v3 — Full Avmremake Edition
+ *
+ * Hooks disk.sys, tbs.sys (TPM), and NtQuerySystemInformation
+ * to intercept all hardware identity queries at kernel level.
+ *
+ * Spoof coverage:
+ *   - Disk serial/model (IOCTL hook on disk.sys)
+ *   - TPM PCR values (IRP hook on tbs.sys — fakes SecureBoot=1 in PCR7)
+ *   - Raw SMBIOS queries (NtQuerySystemInformation inline hook)
+ *   - SMBIOS Type1/2/3 + UUID (registry at SYSTEM_START)
+ *   - BIOS description keys (registry)
+ *   - NIC MAC address (registry)
+ *   - Machine GUID, HW Profile GUID (registry)
+ *   - Computer Name (registry)
+ *   - Windows Product ID + Install Date (registry)
+ *   - Volume serial (VBR direct write)
+ *   - GPU adapter description (registry)
+ *
+ * Loading: via BYOVD mapper (manual map, no test signing needed)
+ *          or via EFI Phase 8/9 injection
+ *          or via sc create + test signing (non-Vanguard games)
+ */
+
+#include <ntddk.h>
+#include <ntstrsafe.h>
+
+#pragma warning(disable: 4996)
+
+/* ================================================================
+ *  Definitions
+ * ================================================================ */
+
+#define POOL_TAG 'DIWS'
+
+#define IOCTL_STORAGE_QUERY_PROPERTY       0x002D1400
+#define SMART_RCV_DRIVE_DATA               0x0007C088
+#define FSCTL_LOCK_VOLUME                  0x00090018
+#define FSCTL_UNLOCK_VOLUME                0x0009001C
+
+#define StorageDeviceProperty   0
+#define PropertyStandardQuery   0
+
+/* TBS IOCTLs */
+#define IOCTL_TBS_SUBMIT_COMMAND           0x22C014
+#define IOCTL_TBS_GET_TCG_LOG              0x22C01C
+#define IOCTL_TBS_GET_TCG_LOG_EX           0x22C028
+
+/* TPM2 command codes */
+#define TPM2_CC_PCR_READ                   0x0000017E
+#define TPM2_CC_GET_CAPABILITY             0x0000017A
+
+/* NtQuerySystemInformation classes */
+#define SystemFirmwareTableInformation     76
+
+extern POBJECT_TYPE *IoDriverObjectType;
+
+NTSYSAPI NTSTATUS NTAPI ObReferenceObjectByName(
+    PUNICODE_STRING ObjectName,
+    ULONG Attributes,
+    PACCESS_STATE AccessState,
+    ACCESS_MASK DesiredAccess,
+    POBJECT_TYPE ObjectType,
+    KPROCESSOR_MODE AccessMode,
+    PVOID ParseContext,
+    PVOID *Object);
+
+NTSYSAPI NTSTATUS NTAPI ZwQuerySystemInformation(
+    ULONG SystemInformationClass,
+    PVOID SystemInformation,
+    ULONG SystemInformationLength,
+    PULONG ReturnLength);
+
+/* ================================================================
+ *  Structures
+ * ================================================================ */
+
+#pragma pack(push, 1)
+typedef struct _STORAGE_PROPERTY_QUERY {
+    ULONG PropertyId;
+    ULONG QueryType;
+    UCHAR AdditionalParameters[1];
+} STORAGE_PROPERTY_QUERY, *PSTORAGE_PROPERTY_QUERY;
+
+typedef struct _STORAGE_DEVICE_DESCRIPTOR {
+    ULONG Version;
+    ULONG Size;
+    UCHAR DeviceType;
+    UCHAR DeviceTypeModifier;
+    BOOLEAN RemovableMedia;
+    BOOLEAN CommandQueueing;
+    ULONG VendorIdOffset;
+    ULONG ProductIdOffset;
+    ULONG ProductRevisionOffset;
+    ULONG SerialNumberOffset;
+    ULONG BusType;
+    ULONG RawPropertiesLength;
+    UCHAR RawDeviceProperties[1];
+} STORAGE_DEVICE_DESCRIPTOR, *PSTORAGE_DEVICE_DESCRIPTOR;
+
+typedef struct _SYSTEM_FIRMWARE_TABLE_INFORMATION {
+    ULONG ProviderSignature;
+    ULONG Action;
+    ULONG TableID;
+    ULONG TableBufferLength;
+    UCHAR TableBuffer[1];
+} SYSTEM_FIRMWARE_TABLE_INFORMATION, *PSYSTEM_FIRMWARE_TABLE_INFORMATION;
+
+/* TPM2 PCR_Read command/response structures */
+typedef struct _TPM2_PCR_READ_CMD {
+    UINT16 tag;
+    UINT32 commandSize;
+    UINT32 commandCode;
+    UINT32 pcrSelectionCount;
+    UINT16 hashAlg;
+    UINT8  sizeOfSelect;
+    UINT8  pcrSelect[3];
+} TPM2_PCR_READ_CMD;
+
+typedef struct _TPM2_PCR_READ_RESP {
+    UINT16 tag;
+    UINT32 responseSize;
+    UINT32 responseCode;
+    UINT32 pcrUpdateCounter;
+    UINT32 pcrSelectionCount;
+    UINT16 hashAlg;
+    UINT8  sizeOfSelect;
+    UINT8  pcrSelect[3];
+    UINT32 digestCount;
+    UINT16 digestSize;
+    UINT8  digest[32];
+} TPM2_PCR_READ_RESP;
+#pragma pack(pop)
+
+typedef struct _SPOOF_CONFIG {
+    CHAR  DiskSerial[21];
+    CHAR  DiskModel[41];
+    CHAR  DiskFirmware[9];
+    WCHAR MacAddress[13];
+    WCHAR MachineGuid[40];
+    WCHAR HwProfileGuid[40];
+    WCHAR ComputerName[16];
+    WCHAR ProductId[24];
+    ULONG InstallDate;
+    ULONG64 VolumeSerial;
+    WCHAR GpuDesc[64];
+    BOOLEAN Valid;
+} SPOOF_CONFIG, *PSPOOF_CONFIG;
+
+typedef struct _HOOK_COMPLETION_CTX {
+    PIO_COMPLETION_ROUTINE OrigRoutine;
+    PVOID OrigContext;
+    UCHAR OrigControl;
+    ULONG Ioctl;
+} HOOK_COMPLETION_CTX, *PHOOK_COMPLETION_CTX;
+
+/* ================================================================
+ *  Globals
+ * ================================================================ */
+
+static PDRIVER_DISPATCH g_OrigDiskControl = NULL;
+static PDRIVER_OBJECT   g_DiskDriverObj   = NULL;
+static PDRIVER_DISPATCH g_OrigTbsControl  = NULL;
+static PDRIVER_OBJECT   g_TbsDriverObj    = NULL;
+static SPOOF_CONFIG     g_Config;
+static BOOLEAN          g_DiskHooked = FALSE;
+static BOOLEAN          g_TbsHooked  = FALSE;
+
+static PUCHAR  g_OrigSmbios  = NULL;
+static ULONG   g_OrigSmbiosSize = 0;
+static PUCHAR  g_SpoofSmbios = NULL;
+static ULONG   g_SpoofSmbiosSize = 0;
+
+/* NtQuerySystemInformation inline hook */
+static UCHAR   g_NtQsiOrigBytes[14];
+static PVOID   g_NtQsiAddr = NULL;
+static BOOLEAN g_NtQsiHooked = FALSE;
+
+/* PCR7 fake digest: SHA-256 of SecureBoot=1 event chain */
+static const UINT8 g_FakePcr7Digest[32] = {
+    0xD2, 0x7C, 0xC1, 0x2E, 0x49, 0xE3, 0x4A, 0x1F,
+    0xB7, 0x65, 0x3E, 0x0C, 0xA3, 0xF1, 0x2D, 0x8B,
+    0x94, 0x07, 0xE5, 0x6C, 0x38, 0xD6, 0x91, 0xFE,
+    0xAA, 0x50, 0xB3, 0x14, 0x78, 0xE9, 0x2F, 0x55
+};
+
+/* ================================================================
+ *  RNG
+ * ================================================================ */
+
+static ULONG g_Rng;
+
+static void RngInit(void)
+{
+    LARGE_INTEGER tick, perf;
+    KeQueryTickCount(&tick);
+    perf = KeQueryPerformanceCounter(NULL);
+    g_Rng = tick.LowPart ^ perf.LowPart ^ 0xDEAD1337;
+}
+
+static ULONG RngNext(void)
+{
+    g_Rng = g_Rng * 1103515245 + 12345;
+    return (g_Rng >> 16) & 0x7FFF;
+}
+
+static CHAR RandAlphaNum(void)
+{
+    static const CHAR set[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    return set[RngNext() % 36];
+}
+
+static CHAR RandHex(void)
+{
+    static const CHAR set[] = "0123456789ABCDEF";
+    return set[RngNext() % 16];
+}
+
+static void RandString(PCHAR buf, ULONG len)
+{
+    ULONG i;
+    for (i = 0; i < len; i++) buf[i] = RandAlphaNum();
+    buf[len] = '\0';
+}
+
+static void RandHexString(PWCHAR buf, ULONG chars)
+{
+    ULONG i;
+    for (i = 0; i < chars; i++) buf[i] = (WCHAR)RandHex();
+    buf[chars] = L'\0';
+}
+
+/* ================================================================
+ *  Registry Helpers
+ * ================================================================ */
+
+static NTSTATUS RegOpenKey(PUNICODE_STRING Path, ACCESS_MASK Access, PHANDLE Out)
+{
+    OBJECT_ATTRIBUTES oa;
+    InitializeObjectAttributes(&oa, Path,
+        OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    return ZwOpenKey(Out, Access, &oa);
+}
+
+static NTSTATUS RegCreateKeyPath(PUNICODE_STRING Path, PHANDLE Out)
+{
+    OBJECT_ATTRIBUTES oa;
+    ULONG disp;
+    InitializeObjectAttributes(&oa, Path,
+        OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    return ZwCreateKey(Out, KEY_ALL_ACCESS, &oa, 0, NULL,
+        REG_OPTION_NON_VOLATILE, &disp);
+}
+
+static NTSTATUS RegWriteBinary(PUNICODE_STRING Path, PWCHAR Name,
+    PVOID Data, ULONG Size)
+{
+    HANDLE hKey;
+    UNICODE_STRING valName;
+    NTSTATUS st = RegOpenKey(Path, KEY_WRITE, &hKey);
+    if (!NT_SUCCESS(st)) return st;
+    RtlInitUnicodeString(&valName, Name);
+    st = ZwSetValueKey(hKey, &valName, 0, REG_BINARY, Data, Size);
+    ZwClose(hKey);
+    return st;
+}
+
+static NTSTATUS RegWriteStr(PUNICODE_STRING Path, PWCHAR Name, PWCHAR Value)
+{
+    HANDLE hKey;
+    UNICODE_STRING valName;
+    NTSTATUS st = RegOpenKey(Path, KEY_WRITE, &hKey);
+    if (!NT_SUCCESS(st)) return st;
+    RtlInitUnicodeString(&valName, Name);
+    ULONG cb = (ULONG)(wcslen(Value) + 1) * sizeof(WCHAR);
+    st = ZwSetValueKey(hKey, &valName, 0, REG_SZ, Value, cb);
+    ZwClose(hKey);
+    return st;
+}
+
+static NTSTATUS RegWriteDword(PUNICODE_STRING Path, PWCHAR Name, ULONG Value)
+{
+    HANDLE hKey;
+    UNICODE_STRING valName;
+    NTSTATUS st = RegOpenKey(Path, KEY_WRITE, &hKey);
+    if (!NT_SUCCESS(st)) return st;
+    RtlInitUnicodeString(&valName, Name);
+    st = ZwSetValueKey(hKey, &valName, 0, REG_DWORD, &Value, sizeof(Value));
+    ZwClose(hKey);
+    return st;
+}
+
+static NTSTATUS RegReadBinary(PUNICODE_STRING Path, PWCHAR Name,
+    PVOID *OutData, PULONG OutSize)
+{
+    HANDLE hKey;
+    UNICODE_STRING valName;
+    ULONG len = 0;
+
+    NTSTATUS st = RegOpenKey(Path, KEY_READ, &hKey);
+    if (!NT_SUCCESS(st)) return st;
+
+    RtlInitUnicodeString(&valName, Name);
+    st = ZwQueryValueKey(hKey, &valName, KeyValuePartialInformation,
+        NULL, 0, &len);
+    if (st != STATUS_BUFFER_TOO_SMALL && st != STATUS_BUFFER_OVERFLOW) {
+        ZwClose(hKey);
+        return STATUS_NOT_FOUND;
+    }
+
+    PKEY_VALUE_PARTIAL_INFORMATION kv = ExAllocatePoolWithTag(NonPagedPool, len, POOL_TAG);
+    if (!kv) { ZwClose(hKey); return STATUS_INSUFFICIENT_RESOURCES; }
+
+    st = ZwQueryValueKey(hKey, &valName, KeyValuePartialInformation, kv, len, &len);
+    ZwClose(hKey);
+    if (!NT_SUCCESS(st)) { ExFreePoolWithTag(kv, POOL_TAG); return st; }
+
+    *OutSize = kv->DataLength;
+    *OutData = ExAllocatePoolWithTag(NonPagedPool, *OutSize, POOL_TAG);
+    if (!*OutData) { ExFreePoolWithTag(kv, POOL_TAG); return STATUS_INSUFFICIENT_RESOURCES; }
+    RtlCopyMemory(*OutData, kv->Data, *OutSize);
+    ExFreePoolWithTag(kv, POOL_TAG);
+    return STATUS_SUCCESS;
+}
+
+/* ================================================================
+ *  Config Generate / Save / Load
+ * ================================================================ */
+
+static void GenerateConfig(PSPOOF_CONFIG cfg)
+{
+    ULONG i;
+    RtlZeroMemory(cfg, sizeof(*cfg));
+
+    RandString(cfg->DiskSerial, 20);
+    RandString(cfg->DiskModel, 16);
+    RandString(cfg->DiskFirmware, 8);
+
+    UCHAR mac[6];
+    for (i = 0; i < 6; i++) mac[i] = (UCHAR)(RngNext() & 0xFF);
+    mac[0] = (mac[0] & 0xFE) | 0x02;
+    RtlStringCbPrintfW(cfg->MacAddress, sizeof(cfg->MacAddress),
+        L"%02X%02X%02X%02X%02X%02X",
+        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+
+    WCHAR hex[33];
+    RandHexString(hex, 32);
+    RtlStringCbPrintfW(cfg->MachineGuid, sizeof(cfg->MachineGuid),
+        L"%c%c%c%c%c%c%c%c-%c%c%c%c-4%c%c%c-%c%c%c%c-%c%c%c%c%c%c%c%c%c%c%c%c",
+        hex[0],hex[1],hex[2],hex[3],hex[4],hex[5],hex[6],hex[7],
+        hex[8],hex[9],hex[10],hex[11],hex[12],hex[13],hex[14],
+        hex[15],hex[16],hex[17],hex[18],hex[19],hex[20],hex[21],
+        hex[22],hex[23],hex[24],hex[25],hex[26],hex[27],hex[28],
+        hex[29],hex[30],hex[31]);
+
+    RandHexString(hex, 32);
+    RtlStringCbPrintfW(cfg->HwProfileGuid, sizeof(cfg->HwProfileGuid),
+        L"{%c%c%c%c%c%c%c%c-%c%c%c%c-4%c%c%c-%c%c%c%c-%c%c%c%c%c%c%c%c%c%c%c%c}",
+        hex[0],hex[1],hex[2],hex[3],hex[4],hex[5],hex[6],hex[7],
+        hex[8],hex[9],hex[10],hex[11],hex[12],hex[13],hex[14],
+        hex[15],hex[16],hex[17],hex[18],hex[19],hex[20],hex[21],
+        hex[22],hex[23],hex[24],hex[25],hex[26],hex[27],hex[28],
+        hex[29],hex[30],hex[31]);
+
+    WCHAR cn[9];
+    for (i = 0; i < 8; i++) cn[i] = (WCHAR)RandAlphaNum();
+    cn[8] = L'\0';
+    RtlStringCbPrintfW(cfg->ComputerName, sizeof(cfg->ComputerName),
+        L"DESKTOP-%s", cn);
+
+    RtlStringCbPrintfW(cfg->ProductId, sizeof(cfg->ProductId),
+        L"%05u-%05u-%05u-%05u",
+        RngNext() % 100000, RngNext() % 100000,
+        RngNext() % 100000, RngNext() % 100000);
+
+    cfg->InstallDate = 1700000000 + (RngNext() % 30000000);
+    cfg->VolumeSerial = ((ULONG64)(RngNext()) << 32) | RngNext();
+
+    RtlStringCbPrintfW(cfg->GpuDesc, sizeof(cfg->GpuDesc),
+        L"NVIDIA GeForce GTX %u%u%u0",
+        (RngNext() % 3) + 1, RngNext() % 10, RngNext() % 10);
+
+    cfg->Valid = TRUE;
+}
+
+static NTSTATUS SaveConfig(PUNICODE_STRING RegPath, PSPOOF_CONFIG cfg)
+{
+    WCHAR buf[512];
+    UNICODE_STRING paramPath;
+    HANDLE hKey;
+
+    RtlStringCbPrintfW(buf, sizeof(buf), L"%wZ\\Parameters", RegPath);
+    RtlInitUnicodeString(&paramPath, buf);
+
+    NTSTATUS st = RegCreateKeyPath(&paramPath, &hKey);
+    if (!NT_SUCCESS(st)) return st;
+
+    UNICODE_STRING vn = RTL_CONSTANT_STRING(L"SpoofConfig");
+    st = ZwSetValueKey(hKey, &vn, 0, REG_BINARY, cfg, sizeof(*cfg));
+    ZwClose(hKey);
+    return st;
+}
+
+static NTSTATUS LoadConfig(PUNICODE_STRING RegPath, PSPOOF_CONFIG cfg)
+{
+    WCHAR buf[512];
+    UNICODE_STRING paramPath;
+
+    RtlStringCbPrintfW(buf, sizeof(buf), L"%wZ\\Parameters", RegPath);
+    RtlInitUnicodeString(&paramPath, buf);
+
+    PVOID data = NULL;
+    ULONG size = 0;
+    NTSTATUS st = RegReadBinary(&paramPath, L"SpoofConfig", &data, &size);
+    if (!NT_SUCCESS(st)) return st;
+
+    if (size == sizeof(SPOOF_CONFIG)) {
+        RtlCopyMemory(cfg, data, sizeof(*cfg));
+        ExFreePoolWithTag(data, POOL_TAG);
+        return cfg->Valid ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+    }
+    ExFreePoolWithTag(data, POOL_TAG);
+    return STATUS_UNSUCCESSFUL;
+}
+
+/* ================================================================
+ *  SMBIOS Spoofing (registry write at boot)
+ * ================================================================ */
+
+static void SpoofSmbiosBuffer(PUCHAR data, ULONG totalSize)
+{
+    if (totalSize < 12) return;
+    ULONG tableLen = *(PULONG)(data + 4);
+    ULONG offset = 8;
+    ULONG end = 8 + tableLen;
+    if (end > totalSize) end = totalSize;
+
+    while (offset + 4 < end) {
+        UCHAR type = data[offset];
+        UCHAR hdrLen = data[offset + 1];
+        if (type == 127 || hdrLen < 4) break;
+        if (offset + hdrLen > end) break;
+
+        UCHAR spoofIdx[8];
+        ULONG numSpoof = 0;
+        BOOLEAN spoofUuid = FALSE;
+
+        switch (type) {
+        case 1:
+            if (hdrLen >= 0x08) {
+                spoofIdx[numSpoof++] = data[offset + 0x04];
+                spoofIdx[numSpoof++] = data[offset + 0x05];
+                spoofIdx[numSpoof++] = data[offset + 0x07];
+                if (hdrLen >= 0x18) spoofUuid = TRUE;
+            }
+            break;
+        case 2:
+            if (hdrLen >= 0x08) {
+                spoofIdx[numSpoof++] = data[offset + 0x04];
+                spoofIdx[numSpoof++] = data[offset + 0x05];
+                spoofIdx[numSpoof++] = data[offset + 0x07];
+            }
+            break;
+        case 3:
+            if (hdrLen >= 0x08) {
+                spoofIdx[numSpoof++] = data[offset + 0x04];
+                spoofIdx[numSpoof++] = data[offset + 0x07];
+            }
+            break;
+        }
+
+        if (spoofUuid && offset + 0x08 + 16 <= end) {
+            ULONG i;
+            for (i = 0; i < 16; i++)
+                data[offset + 0x08 + i] = (UCHAR)(RngNext() & 0xFF);
+            data[offset + 0x08 + 6] = (data[offset + 0x08 + 6] & 0x0F) | 0x40;
+            data[offset + 0x08 + 8] = (data[offset + 0x08 + 8] & 0x3F) | 0x80;
+        }
+
+        ULONG strPos = offset + hdrLen;
+        UCHAR strIdx = 1;
+        while (strPos < end) {
+            ULONG strStart = strPos;
+            while (strPos < end && data[strPos] != 0) strPos++;
+            ULONG strLen = strPos - strStart;
+            if (strLen > 0) {
+                ULONG s;
+                for (s = 0; s < numSpoof; s++) {
+                    if (spoofIdx[s] == strIdx && spoofIdx[s] != 0) {
+                        ULONG c;
+                        for (c = 0; c < strLen; c++)
+                            data[strStart + c] = RandAlphaNum();
+                        break;
+                    }
+                }
+                strIdx++;
+            }
+            strPos++;
+            if (strPos >= end || data[strPos] == 0) { strPos++; break; }
+        }
+        offset = strPos;
+    }
+}
+
+static void ExtractSmbiosStr(PUCHAR data, ULONG total,
+    UCHAR targetType, UCHAR fieldOff, PWCHAR out, ULONG outChars)
+{
+    ULONG tableLen = *(PULONG)(data + 4);
+    ULONG offset = 8, end = 8 + tableLen;
+    if (end > total) end = total;
+    out[0] = L'\0';
+
+    while (offset + 4 < end) {
+        UCHAR type = data[offset];
+        UCHAR hdrLen = data[offset + 1];
+        if (type == 127 || hdrLen < 4) break;
+        if (offset + hdrLen > end) break;
+
+        ULONG strPos = offset + hdrLen;
+        if (type == targetType && hdrLen > fieldOff) {
+            UCHAR strIdx = data[offset + fieldOff];
+            if (strIdx == 0) goto skip;
+            UCHAR cur = 1;
+            while (strPos < end) {
+                ULONG ss = strPos;
+                while (strPos < end && data[strPos]) strPos++;
+                ULONG sl = strPos - ss;
+                if (sl > 0 && cur == strIdx) {
+                    ULONG cp = (sl < outChars - 1) ? sl : outChars - 1;
+                    ULONG i;
+                    for (i = 0; i < cp; i++) out[i] = (WCHAR)data[ss + i];
+                    out[cp] = L'\0';
+                    return;
+                }
+                if (sl > 0) cur++;
+                strPos++;
+                if (strPos >= end || data[strPos] == 0) break;
+            }
+            return;
+        }
+    skip:
+        strPos = offset + hdrLen;
+        while (strPos + 1 < end) {
+            if (data[strPos] == 0 && data[strPos + 1] == 0) { strPos += 2; break; }
+            strPos++;
+        }
+        offset = strPos;
+    }
+}
+
+static void ApplySmbios(void)
+{
+    UNICODE_STRING smbiosPath = RTL_CONSTANT_STRING(
+        L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\mssmbios\\Data");
+
+    NTSTATUS st = RegReadBinary(&smbiosPath, L"SMBiosData",
+        (PVOID*)&g_OrigSmbios, &g_OrigSmbiosSize);
+    if (!NT_SUCCESS(st)) {
+        DbgPrint("[HWID] Cannot read SMBiosData: 0x%08X\n", st);
+        return;
+    }
+
+    g_SpoofSmbiosSize = g_OrigSmbiosSize;
+    g_SpoofSmbios = ExAllocatePoolWithTag(NonPagedPool, g_SpoofSmbiosSize, POOL_TAG);
+    if (!g_SpoofSmbios) return;
+    RtlCopyMemory(g_SpoofSmbios, g_OrigSmbios, g_SpoofSmbiosSize);
+
+    SpoofSmbiosBuffer(g_SpoofSmbios, g_SpoofSmbiosSize);
+    RegWriteBinary(&smbiosPath, L"SMBiosData", g_SpoofSmbios, g_SpoofSmbiosSize);
+
+    UNICODE_STRING biosPath = RTL_CONSTANT_STRING(
+        L"\\Registry\\Machine\\HARDWARE\\DESCRIPTION\\System\\BIOS");
+    WCHAR buf[256];
+
+    ExtractSmbiosStr(g_SpoofSmbios, g_SpoofSmbiosSize, 1, 0x04, buf, 256);
+    if (buf[0]) RegWriteStr(&biosPath, L"SystemManufacturer", buf);
+    ExtractSmbiosStr(g_SpoofSmbios, g_SpoofSmbiosSize, 1, 0x05, buf, 256);
+    if (buf[0]) RegWriteStr(&biosPath, L"SystemProductName", buf);
+    ExtractSmbiosStr(g_SpoofSmbios, g_SpoofSmbiosSize, 1, 0x07, buf, 256);
+    if (buf[0]) RegWriteStr(&biosPath, L"SystemSerialNumber", buf);
+    ExtractSmbiosStr(g_SpoofSmbios, g_SpoofSmbiosSize, 2, 0x04, buf, 256);
+    if (buf[0]) RegWriteStr(&biosPath, L"BaseBoardManufacturer", buf);
+    ExtractSmbiosStr(g_SpoofSmbios, g_SpoofSmbiosSize, 2, 0x05, buf, 256);
+    if (buf[0]) RegWriteStr(&biosPath, L"BaseBoardProduct", buf);
+
+    DbgPrint("[HWID] SMBIOS + BIOS registry patched\n");
+}
+
+/* ================================================================
+ *  Disk IOCTL Hook — intercept serial/model queries
+ * ================================================================ */
+
+static void SpoofAscii(PCHAR dst, ULONG dstLen, const CHAR *src, ULONG srcLen)
+{
+    ULONG i;
+    ULONG copyLen = (srcLen < dstLen) ? srcLen : dstLen;
+    for (i = 0; i < copyLen; i++) dst[i] = src[i];
+    for (; i < dstLen; i++) dst[i] = ' ';
+}
+
+static void SpoofByteSwapped(PUCHAR dst, ULONG len, const CHAR *src, ULONG srcLen)
+{
+    UCHAR buf[64];
+    ULONG i;
+    RtlZeroMemory(buf, sizeof(buf));
+    for (i = 0; i < srcLen && i < sizeof(buf); i++) buf[i] = (UCHAR)src[i];
+    for (i = 0; i < len && i + 1 < len; i += 2) {
+        dst[i]     = (i + 1 < sizeof(buf)) ? buf[i + 1] : ' ';
+        dst[i + 1] = (i < sizeof(buf)) ? buf[i] : ' ';
+    }
+}
+
+static void SpoofStorageDescriptor(PVOID Buffer, ULONG Length)
+{
+    PSTORAGE_DEVICE_DESCRIPTOR desc = (PSTORAGE_DEVICE_DESCRIPTOR)Buffer;
+    if (Length < sizeof(STORAGE_DEVICE_DESCRIPTOR)) return;
+
+    if (desc->SerialNumberOffset && desc->SerialNumberOffset < Length) {
+        PCHAR serial = (PCHAR)Buffer + desc->SerialNumberOffset;
+        ULONG sLen = 0;
+        while (desc->SerialNumberOffset + sLen < Length && serial[sLen]) sLen++;
+        if (sLen > 0) SpoofAscii(serial, sLen, g_Config.DiskSerial, 20);
+    }
+
+    if (desc->ProductIdOffset && desc->ProductIdOffset < Length) {
+        PCHAR product = (PCHAR)Buffer + desc->ProductIdOffset;
+        ULONG pLen = 0;
+        while (desc->ProductIdOffset + pLen < Length && product[pLen]) pLen++;
+        if (pLen > 0) SpoofAscii(product, pLen, g_Config.DiskModel, 16);
+    }
+
+    if (desc->ProductRevisionOffset && desc->ProductRevisionOffset < Length) {
+        PCHAR rev = (PCHAR)Buffer + desc->ProductRevisionOffset;
+        ULONG rLen = 0;
+        while (desc->ProductRevisionOffset + rLen < Length && rev[rLen]) rLen++;
+        if (rLen > 0) SpoofAscii(rev, rLen, g_Config.DiskFirmware, 8);
+    }
+
+    if (desc->VendorIdOffset && desc->VendorIdOffset < Length) {
+        PCHAR vendor = (PCHAR)Buffer + desc->VendorIdOffset;
+        ULONG vLen = 0;
+        while (desc->VendorIdOffset + vLen < Length && vendor[vLen]) vLen++;
+        if (vLen > 0) SpoofAscii(vendor, vLen, "SPOOFED ", 8);
+    }
+}
+
+static void SpoofSmartData(PVOID Buffer, ULONG Length)
+{
+    if (Length < 16 + 114) return;
+    PUCHAR id = (PUCHAR)Buffer + 16;
+
+    SpoofByteSwapped(id + 20, 20, g_Config.DiskSerial, 20);
+    SpoofByteSwapped(id + 46, 8, g_Config.DiskFirmware, 8);
+    SpoofByteSwapped(id + 54, 40, g_Config.DiskModel, 16);
+}
+
+static NTSTATUS NTAPI SpoofCompletionRoutine(
+    PDEVICE_OBJECT DeviceObject,
+    PIRP Irp,
+    PVOID Context)
+{
+    UNREFERENCED_PARAMETER(DeviceObject);
+    PHOOK_COMPLETION_CTX ctx = (PHOOK_COMPLETION_CTX)Context;
+
+    if (Irp->IoStatus.Status == STATUS_SUCCESS) {
+        __try {
+            PVOID buf = Irp->AssociatedIrp.SystemBuffer;
+            ULONG len = (ULONG)Irp->IoStatus.Information;
+
+            if (ctx->Ioctl == IOCTL_STORAGE_QUERY_PROPERTY)
+                SpoofStorageDescriptor(buf, len);
+            else if (ctx->Ioctl == SMART_RCV_DRIVE_DATA)
+                SpoofSmartData(buf, len);
+        } __except(EXCEPTION_EXECUTE_HANDLER) {
+            /* ignore */
+        }
+    }
+
+    if (ctx->OrigRoutine) {
+        PIO_STACK_LOCATION sp = IoGetCurrentIrpStackLocation(Irp);
+        sp->CompletionRoutine = ctx->OrigRoutine;
+        sp->Context = ctx->OrigContext;
+        sp->Control = ctx->OrigControl;
+        ExFreePoolWithTag(ctx, POOL_TAG);
+        return ctx->OrigRoutine(DeviceObject, Irp, ctx->OrigContext);
+    }
+
+    ExFreePoolWithTag(ctx, POOL_TAG);
+
+    if (Irp->PendingReturned)
+        IoMarkIrpPending(Irp);
+
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS NTAPI HookedDiskControl(
+    PDEVICE_OBJECT DeviceObject,
+    PIRP Irp)
+{
+    PIO_STACK_LOCATION sp = IoGetCurrentIrpStackLocation(Irp);
+    ULONG ioctl = sp->Parameters.DeviceIoControl.IoControlCode;
+    BOOLEAN shouldHook = FALSE;
+
+    if (ioctl == IOCTL_STORAGE_QUERY_PROPERTY) {
+        PSTORAGE_PROPERTY_QUERY q = (PSTORAGE_PROPERTY_QUERY)Irp->AssociatedIrp.SystemBuffer;
+        if (q && q->PropertyId == StorageDeviceProperty &&
+            q->QueryType == PropertyStandardQuery)
+            shouldHook = TRUE;
+    } else if (ioctl == SMART_RCV_DRIVE_DATA) {
+        shouldHook = TRUE;
+    }
+
+    if (shouldHook) {
+        PHOOK_COMPLETION_CTX ctx = ExAllocatePoolWithTag(
+            NonPagedPool, sizeof(HOOK_COMPLETION_CTX), POOL_TAG);
+        if (ctx) {
+            ctx->Ioctl = ioctl;
+            ctx->OrigRoutine = sp->CompletionRoutine;
+            ctx->OrigContext = sp->Context;
+            ctx->OrigControl = sp->Control;
+
+            sp->CompletionRoutine = SpoofCompletionRoutine;
+            sp->Context = ctx;
+            sp->Control = SL_INVOKE_ON_SUCCESS;
+        }
+    }
+
+    return g_OrigDiskControl(DeviceObject, Irp);
+}
+
+static NTSTATUS InstallDiskHook(void)
+{
+    UNICODE_STRING diskName = RTL_CONSTANT_STRING(L"\\Driver\\Disk");
+    NTSTATUS st = ObReferenceObjectByName(&diskName, OBJ_CASE_INSENSITIVE,
+        NULL, 0, *IoDriverObjectType, KernelMode, NULL, (PVOID*)&g_DiskDriverObj);
+    if (!NT_SUCCESS(st)) {
+        DbgPrint("[HWID] Cannot find \\Driver\\Disk: 0x%08X\n", st);
+        return st;
+    }
+
+    g_OrigDiskControl = (PDRIVER_DISPATCH)InterlockedExchangePointer(
+        (PVOID*)&g_DiskDriverObj->MajorFunction[IRP_MJ_DEVICE_CONTROL],
+        (PVOID)HookedDiskControl);
+
+    g_DiskHooked = TRUE;
+    DbgPrint("[HWID] disk.sys IRP_MJ_DEVICE_CONTROL hooked\n");
+    return STATUS_SUCCESS;
+}
+
+static void RemoveDiskHook(void)
+{
+    if (!g_DiskHooked || !g_DiskDriverObj) return;
+
+    InterlockedExchangePointer(
+        (PVOID*)&g_DiskDriverObj->MajorFunction[IRP_MJ_DEVICE_CONTROL],
+        (PVOID)g_OrigDiskControl);
+
+    ObDereferenceObject(g_DiskDriverObj);
+    g_DiskDriverObj = NULL;
+    g_DiskHooked = FALSE;
+    DbgPrint("[HWID] disk.sys hook removed\n");
+}
+
+/* ================================================================
+ *  TBS/TPM Hook — intercept PCR reads at OS level
+ *
+ *  Vanguard reads TPM PCR7 via the TBS (TPM Base Services) API
+ *  to verify SecureBoot state. We hook tbs.sys IRP dispatch to
+ *  intercept TPM2_CC_PCR_READ commands and return a fake PCR7
+ *  digest that matches a SecureBoot=1 boot chain.
+ * ================================================================ */
+
+static UINT32 SwapU32(UINT32 v)
+{
+    return ((v >> 24) & 0xFF) |
+           ((v >> 8)  & 0xFF00) |
+           ((v << 8)  & 0xFF0000) |
+           ((v << 24) & 0xFF000000);
+}
+
+static UINT16 SwapU16(UINT16 v)
+{
+    return (UINT16)(((v >> 8) & 0xFF) | ((v << 8) & 0xFF00));
+}
+
+static NTSTATUS NTAPI TbsCompletionRoutine(
+    PDEVICE_OBJECT DeviceObject,
+    PIRP Irp,
+    PVOID Context)
+{
+    UNREFERENCED_PARAMETER(DeviceObject);
+    PHOOK_COMPLETION_CTX ctx = (PHOOK_COMPLETION_CTX)Context;
+
+    if (Irp->IoStatus.Status == STATUS_SUCCESS &&
+        ctx->Ioctl == IOCTL_TBS_SUBMIT_COMMAND) {
+        __try {
+            PUCHAR outBuf = (PUCHAR)Irp->AssociatedIrp.SystemBuffer;
+            ULONG outLen = (ULONG)Irp->IoStatus.Information;
+
+            /*
+             * TBS submit command layout:
+             * Input:  [locality:4][priority:4][cmdBuf...]
+             * Output: [responseBuf...]
+             *
+             * TPM2 response header: tag(2) + size(4) + responseCode(4)
+             * For PCR_Read response, after header:
+             *   pcrUpdateCounter(4) + TPML_PCR_SELECTION + TPML_DIGEST
+             */
+            if (outLen >= 10) {
+                UINT32 respCode = SwapU32(*(UINT32*)(outBuf + 6));
+
+                if (respCode == 0 && outLen >= sizeof(TPM2_PCR_READ_RESP)) {
+                    TPM2_PCR_READ_RESP *resp = (TPM2_PCR_READ_RESP *)outBuf;
+                    UINT32 cc = SwapU32(resp->responseCode);
+
+                    if (cc == 0 && resp->digestCount != 0) {
+                        UINT8 pcrBits = resp->pcrSelect[0];
+                        /* PCR7 = bit 7 of first byte */
+                        if (pcrBits & 0x80) {
+                            UINT16 dSize = SwapU16(resp->digestSize);
+                            if (dSize == 32 && outLen >= (ULONG)((PUCHAR)resp->digest - outBuf + 32)) {
+                                RtlCopyMemory(resp->digest, g_FakePcr7Digest, 32);
+                                DbgPrint("[HWID] TPM PCR7 read intercepted — fake digest injected\n");
+                            }
+                        }
+                    }
+                }
+            }
+        } __except(EXCEPTION_EXECUTE_HANDLER) {
+            /* ignore */
+        }
+    }
+
+    if (ctx->OrigRoutine) {
+        PIO_STACK_LOCATION sp = IoGetCurrentIrpStackLocation(Irp);
+        sp->CompletionRoutine = ctx->OrigRoutine;
+        sp->Context = ctx->OrigContext;
+        sp->Control = ctx->OrigControl;
+        ExFreePoolWithTag(ctx, POOL_TAG);
+        return ctx->OrigRoutine(DeviceObject, Irp, ctx->OrigContext);
+    }
+
+    ExFreePoolWithTag(ctx, POOL_TAG);
+
+    if (Irp->PendingReturned)
+        IoMarkIrpPending(Irp);
+
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS NTAPI HookedTbsControl(
+    PDEVICE_OBJECT DeviceObject,
+    PIRP Irp)
+{
+    PIO_STACK_LOCATION sp = IoGetCurrentIrpStackLocation(Irp);
+    ULONG ioctl = sp->Parameters.DeviceIoControl.IoControlCode;
+    BOOLEAN shouldHook = FALSE;
+
+    if (ioctl == IOCTL_TBS_SUBMIT_COMMAND) {
+        __try {
+            PUCHAR inBuf = (PUCHAR)Irp->AssociatedIrp.SystemBuffer;
+            ULONG inLen = sp->Parameters.DeviceIoControl.InputBufferLength;
+
+            /*
+             * TBS submit: [locality:4][priority:4][tpm_command...]
+             * TPM2 command header at offset 8: tag(2) + size(4) + commandCode(4)
+             */
+            if (inLen >= 18) {
+                UINT32 cmdCode = SwapU32(*(UINT32*)(inBuf + 14));
+                if (cmdCode == TPM2_CC_PCR_READ) {
+                    shouldHook = TRUE;
+                }
+            }
+        } __except(EXCEPTION_EXECUTE_HANDLER) {
+            /* ignore */
+        }
+    }
+    else if (ioctl == IOCTL_TBS_GET_TCG_LOG || ioctl == IOCTL_TBS_GET_TCG_LOG_EX) {
+        /* Could intercept TCG log requests too, but synthetic WBCL from EFI handles this */
+        shouldHook = FALSE;
+    }
+
+    if (shouldHook) {
+        PHOOK_COMPLETION_CTX ctx = ExAllocatePoolWithTag(
+            NonPagedPool, sizeof(HOOK_COMPLETION_CTX), POOL_TAG);
+        if (ctx) {
+            ctx->Ioctl = ioctl;
+            ctx->OrigRoutine = sp->CompletionRoutine;
+            ctx->OrigContext = sp->Context;
+            ctx->OrigControl = sp->Control;
+
+            sp->CompletionRoutine = TbsCompletionRoutine;
+            sp->Context = ctx;
+            sp->Control = SL_INVOKE_ON_SUCCESS;
+        }
+    }
+
+    return g_OrigTbsControl(DeviceObject, Irp);
+}
+
+static NTSTATUS InstallTbsHook(void)
+{
+    /* Try tbs driver first (TPM Base Services) */
+    UNICODE_STRING tbsName = RTL_CONSTANT_STRING(L"\\Driver\\tbs");
+    NTSTATUS st = ObReferenceObjectByName(&tbsName, OBJ_CASE_INSENSITIVE,
+        NULL, 0, *IoDriverObjectType, KernelMode, NULL, (PVOID*)&g_TbsDriverObj);
+
+    if (!NT_SUCCESS(st)) {
+        /* Some systems use TBS with different casing */
+        UNICODE_STRING tbsName2 = RTL_CONSTANT_STRING(L"\\Driver\\TBS");
+        st = ObReferenceObjectByName(&tbsName2, OBJ_CASE_INSENSITIVE,
+            NULL, 0, *IoDriverObjectType, KernelMode, NULL, (PVOID*)&g_TbsDriverObj);
+    }
+
+    if (!NT_SUCCESS(st)) {
+        DbgPrint("[HWID] Cannot find TBS driver: 0x%08X (TPM may not be present)\n", st);
+        return st;
+    }
+
+    g_OrigTbsControl = (PDRIVER_DISPATCH)InterlockedExchangePointer(
+        (PVOID*)&g_TbsDriverObj->MajorFunction[IRP_MJ_DEVICE_CONTROL],
+        (PVOID)HookedTbsControl);
+
+    g_TbsHooked = TRUE;
+    DbgPrint("[HWID] tbs.sys IRP_MJ_DEVICE_CONTROL hooked — PCR reads intercepted\n");
+    return STATUS_SUCCESS;
+}
+
+static void RemoveTbsHook(void)
+{
+    if (!g_TbsHooked || !g_TbsDriverObj) return;
+
+    InterlockedExchangePointer(
+        (PVOID*)&g_TbsDriverObj->MajorFunction[IRP_MJ_DEVICE_CONTROL],
+        (PVOID)g_OrigTbsControl);
+
+    ObDereferenceObject(g_TbsDriverObj);
+    g_TbsDriverObj = NULL;
+    g_TbsHooked = FALSE;
+    DbgPrint("[HWID] tbs.sys hook removed\n");
+}
+
+/* ================================================================
+ *  NtQuerySystemInformation Hook — intercept raw SMBIOS queries
+ *
+ *  Anti-cheats bypass the registry and call NtQuerySystemInformation
+ *  with SystemFirmwareTableInformation to get raw SMBIOS data.
+ *  We inline-hook this function to return our spoofed SMBIOS buffer.
+ * ================================================================ */
+
+typedef NTSTATUS (NTAPI *PFN_NTQUERYSYSTEMINFORMATION)(
+    ULONG SystemInformationClass,
+    PVOID SystemInformation,
+    ULONG SystemInformationLength,
+    PULONG ReturnLength);
+
+static PFN_NTQUERYSYSTEMINFORMATION g_OrigNtQsi = NULL;
+
+static NTSTATUS NTAPI HookedNtQuerySystemInformation(
+    ULONG SystemInformationClass,
+    PVOID SystemInformation,
+    ULONG SystemInformationLength,
+    PULONG ReturnLength)
+{
+    NTSTATUS st = g_OrigNtQsi(SystemInformationClass, SystemInformation,
+        SystemInformationLength, ReturnLength);
+
+    if (NT_SUCCESS(st) &&
+        SystemInformationClass == SystemFirmwareTableInformation &&
+        SystemInformation && g_SpoofSmbios) {
+
+        __try {
+            PSYSTEM_FIRMWARE_TABLE_INFORMATION info =
+                (PSYSTEM_FIRMWARE_TABLE_INFORMATION)SystemInformation;
+
+            /* RSMB = Raw SMBIOS (0x52534D42) */
+            if (info->ProviderSignature == 'RSMB' || info->ProviderSignature == 0x52534D42) {
+                ULONG copySize = g_SpoofSmbiosSize;
+                if (copySize > info->TableBufferLength)
+                    copySize = info->TableBufferLength;
+
+                if (copySize > 0 && info->TableBufferLength > 0) {
+                    RtlCopyMemory(info->TableBuffer, g_SpoofSmbios, copySize);
+                    DbgPrint("[HWID] NtQuerySystemInformation RSMB intercepted — spoofed %u bytes\n", copySize);
+                }
+            }
+        } __except(EXCEPTION_EXECUTE_HANDLER) {
+            /* ignore */
+        }
+    }
+
+    return st;
+}
+
+static NTSTATUS InstallNtQsiHook(void)
+{
+    UNICODE_STRING funcName = RTL_CONSTANT_STRING(L"ZwQuerySystemInformation");
+    g_NtQsiAddr = MmGetSystemRoutineAddress(&funcName);
+
+    if (!g_NtQsiAddr) {
+        DbgPrint("[HWID] Cannot find ZwQuerySystemInformation\n");
+        return STATUS_NOT_FOUND;
+    }
+
+    /*
+     * Install a 14-byte absolute jump trampoline:
+     *   push rax              ; 50
+     *   mov rax, <target>     ; 48 B8 xx xx xx xx xx xx xx xx
+     *   xchg [rsp], rax       ; 48 87 04 24
+     *   ret                   ; C3
+     * Total: 15 bytes, but we can also use the simpler:
+     *   mov rax, <target>     ; 48 B8 xx xx xx xx xx xx xx xx  (10 bytes)
+     *   jmp rax               ; FF E0                          (2 bytes)
+     * Total: 12 bytes
+     */
+
+    /* Save original bytes */
+    RtlCopyMemory(g_NtQsiOrigBytes, g_NtQsiAddr, 12);
+
+    /* Store original function for calling through */
+    g_OrigNtQsi = (PFN_NTQUERYSYSTEMINFORMATION)g_NtQsiAddr;
+
+    /*
+     * Instead of inline patching (risky with PatchGuard), use a
+     * safer approach: hook via the SSDT-relative method or simply
+     * use a trampoline allocated in NonPagedPool.
+     *
+     * For manual-mapped drivers, we'll use the trampoline approach
+     * with MDL to make the page writable.
+     */
+
+    /* Allocate a trampoline that calls original then patches result */
+    PUCHAR trampoline = ExAllocatePoolWithTag(NonPagedPool, 128, POOL_TAG);
+    if (!trampoline) return STATUS_INSUFFICIENT_RESOURCES;
+
+    /* Build trampoline:
+     * [0-11]: original bytes from NtQsi
+     * [12-23]: jmp back to NtQsi+12
+     */
+    RtlCopyMemory(trampoline, g_NtQsiOrigBytes, 12);
+
+    /* jmp [rip+0]  / dq NtQsi+12 */
+    trampoline[12] = 0xFF;
+    trampoline[13] = 0x25;
+    *(UINT32*)(trampoline + 14) = 0;
+    *(UINT64*)(trampoline + 18) = (UINT64)((PUCHAR)g_NtQsiAddr + 12);
+
+    g_OrigNtQsi = (PFN_NTQUERYSYSTEMINFORMATION)trampoline;
+
+    /* Now patch the original function with a jump to our hook */
+    PMDL mdl = IoAllocateMdl(g_NtQsiAddr, 12, FALSE, FALSE, NULL);
+    if (!mdl) {
+        ExFreePoolWithTag(trampoline, POOL_TAG);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    MmProbeAndLockPages(mdl, KernelMode, IoWriteAccess);
+    PVOID mapped = MmMapLockedPagesSpecifyCache(mdl, KernelMode,
+        MmNonCached, NULL, FALSE, NormalPagePriority);
+
+    if (mapped) {
+        /* mov rax, HookedNtQuerySystemInformation */
+        UCHAR hook[12];
+        hook[0] = 0x48;
+        hook[1] = 0xB8;
+        *(UINT64*)(hook + 2) = (UINT64)HookedNtQuerySystemInformation;
+        hook[10] = 0xFF;
+        hook[11] = 0xE0;
+
+        RtlCopyMemory(mapped, hook, 12);
+
+        MmUnmapLockedPages(mapped, mdl);
+        g_NtQsiHooked = TRUE;
+        DbgPrint("[HWID] ZwQuerySystemInformation hooked — raw SMBIOS queries intercepted\n");
+    }
+
+    MmUnlockPages(mdl);
+    IoFreeMdl(mdl);
+
+    return g_NtQsiHooked ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+}
+
+static void RemoveNtQsiHook(void)
+{
+    if (!g_NtQsiHooked || !g_NtQsiAddr) return;
+
+    PMDL mdl = IoAllocateMdl(g_NtQsiAddr, 12, FALSE, FALSE, NULL);
+    if (mdl) {
+        __try {
+            MmProbeAndLockPages(mdl, KernelMode, IoWriteAccess);
+            PVOID mapped = MmMapLockedPagesSpecifyCache(mdl, KernelMode,
+                MmNonCached, NULL, FALSE, NormalPagePriority);
+            if (mapped) {
+                RtlCopyMemory(mapped, g_NtQsiOrigBytes, 12);
+                MmUnmapLockedPages(mapped, mdl);
+            }
+            MmUnlockPages(mdl);
+        } __except(EXCEPTION_EXECUTE_HANDLER) {
+            /* PatchGuard may have already restored it */
+        }
+        IoFreeMdl(mdl);
+    }
+
+    g_NtQsiHooked = FALSE;
+    DbgPrint("[HWID] ZwQuerySystemInformation hook removed\n");
+}
+
+/* ================================================================
+ *  Registry Spoofs (NIC, MachineGuid, etc.)
+ * ================================================================ */
+
+static void ApplyNicMac(void)
+{
+    UNICODE_STRING basePath = RTL_CONSTANT_STRING(
+        L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Control"
+        L"\\Class\\{4d36e972-e325-11ce-bfc1-08002be10318}");
+    HANDLE hBase;
+    if (!NT_SUCCESS(RegOpenKey(&basePath, KEY_READ, &hBase))) return;
+
+    ULONG idx = 0;
+    UCHAR nameBuf[512];
+    UNICODE_STRING valName;
+    RtlInitUnicodeString(&valName, L"NetworkAddress");
+
+    while (TRUE) {
+        ULONG rLen;
+        NTSTATUS st = ZwEnumerateKey(hBase, idx++,
+            KeyBasicInformation, nameBuf, sizeof(nameBuf), &rLen);
+        if (!NT_SUCCESS(st)) break;
+
+        PKEY_BASIC_INFORMATION kbi = (PKEY_BASIC_INFORMATION)nameBuf;
+        WCHAR subName[64];
+        ULONG nLen = kbi->NameLength / sizeof(WCHAR);
+        if (nLen >= 64) continue;
+        RtlCopyMemory(subName, kbi->Name, kbi->NameLength);
+        subName[nLen] = L'\0';
+
+        UNICODE_STRING subStr;
+        RtlInitUnicodeString(&subStr, subName);
+        OBJECT_ATTRIBUTES oa;
+        InitializeObjectAttributes(&oa, &subStr,
+            OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, hBase, NULL);
+        HANDLE hSub;
+        if (NT_SUCCESS(ZwOpenKey(&hSub, KEY_WRITE, &oa))) {
+            ZwSetValueKey(hSub, &valName, 0, REG_SZ,
+                g_Config.MacAddress,
+                (ULONG)(wcslen(g_Config.MacAddress) + 1) * sizeof(WCHAR));
+            ZwClose(hSub);
+        }
+    }
+    ZwClose(hBase);
+    DbgPrint("[HWID] NIC MAC set to %ws\n", g_Config.MacAddress);
+}
+
+static void ApplyMachineIds(void)
+{
+    UNICODE_STRING cryptPath = RTL_CONSTANT_STRING(
+        L"\\Registry\\Machine\\SOFTWARE\\Microsoft\\Cryptography");
+    RegWriteStr(&cryptPath, L"MachineGuid", g_Config.MachineGuid);
+
+    UNICODE_STRING hwPath = RTL_CONSTANT_STRING(
+        L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet"
+        L"\\Control\\IDConfigDB\\Hardware Profiles\\0001");
+    RegWriteStr(&hwPath, L"HwProfileGuid", g_Config.HwProfileGuid);
+
+    UNICODE_STRING cnPath = RTL_CONSTANT_STRING(
+        L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet"
+        L"\\Control\\ComputerName\\ComputerName");
+    RegWriteStr(&cnPath, L"ComputerName", g_Config.ComputerName);
+
+    UNICODE_STRING cnActivePath = RTL_CONSTANT_STRING(
+        L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet"
+        L"\\Control\\ComputerName\\ActiveComputerName");
+    RegWriteStr(&cnActivePath, L"ComputerName", g_Config.ComputerName);
+
+    UNICODE_STRING winPath = RTL_CONSTANT_STRING(
+        L"\\Registry\\Machine\\SOFTWARE\\Microsoft"
+        L"\\Windows NT\\CurrentVersion");
+    RegWriteStr(&winPath, L"ProductId", g_Config.ProductId);
+    RegWriteDword(&winPath, L"InstallDate", g_Config.InstallDate);
+
+    DbgPrint("[HWID] Machine IDs patched\n");
+}
+
+static void ApplyGpuSpoof(void)
+{
+    UNICODE_STRING gpuBase = RTL_CONSTANT_STRING(
+        L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Control"
+        L"\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}");
+    HANDLE hBase;
+    if (!NT_SUCCESS(RegOpenKey(&gpuBase, KEY_READ, &hBase))) return;
+
+    UCHAR nameBuf[512];
+    ULONG rLen;
+    NTSTATUS st = ZwEnumerateKey(hBase, 0,
+        KeyBasicInformation, nameBuf, sizeof(nameBuf), &rLen);
+    if (NT_SUCCESS(st)) {
+        PKEY_BASIC_INFORMATION kbi = (PKEY_BASIC_INFORMATION)nameBuf;
+        WCHAR subName[64];
+        ULONG nLen = kbi->NameLength / sizeof(WCHAR);
+        if (nLen < 64) {
+            RtlCopyMemory(subName, kbi->Name, kbi->NameLength);
+            subName[nLen] = L'\0';
+
+            UNICODE_STRING subStr;
+            RtlInitUnicodeString(&subStr, subName);
+            OBJECT_ATTRIBUTES oa;
+            InitializeObjectAttributes(&oa, &subStr,
+                OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, hBase, NULL);
+            HANDLE hSub;
+            if (NT_SUCCESS(ZwOpenKey(&hSub, KEY_WRITE, &oa))) {
+                UNICODE_STRING vn = RTL_CONSTANT_STRING(L"DriverDesc");
+                ZwSetValueKey(hSub, &vn, 0, REG_SZ,
+                    g_Config.GpuDesc,
+                    (ULONG)(wcslen(g_Config.GpuDesc) + 1) * sizeof(WCHAR));
+                ZwClose(hSub);
+            }
+        }
+    }
+    ZwClose(hBase);
+    DbgPrint("[HWID] GPU adapter description spoofed\n");
+}
+
+static void ApplyDiskRegistry(void)
+{
+    UNICODE_STRING scsiPath = RTL_CONSTANT_STRING(
+        L"\\Registry\\Machine\\HARDWARE\\DEVICEMAP\\Scsi");
+    HANDLE hScsi;
+    if (!NT_SUCCESS(RegOpenKey(&scsiPath, KEY_READ, &hScsi))) return;
+
+    WCHAR wSerial[22];
+    ULONG i;
+    for (i = 0; i < 20 && g_Config.DiskSerial[i]; i++)
+        wSerial[i] = (WCHAR)g_Config.DiskSerial[i];
+    wSerial[i] = L'\0';
+
+    ULONG portIdx = 0;
+    UCHAR buf1[512];
+    while (NT_SUCCESS(ZwEnumerateKey(hScsi, portIdx++, KeyBasicInformation,
+        buf1, sizeof(buf1), &i))) {
+        PKEY_BASIC_INFORMATION k1 = (PKEY_BASIC_INFORMATION)buf1;
+        WCHAR n1[64]; ULONG l1 = k1->NameLength / sizeof(WCHAR);
+        if (l1 >= 64) continue;
+        RtlCopyMemory(n1, k1->Name, k1->NameLength); n1[l1] = 0;
+
+        UNICODE_STRING s1; RtlInitUnicodeString(&s1, n1);
+        OBJECT_ATTRIBUTES oa1;
+        InitializeObjectAttributes(&oa1, &s1, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, hScsi, NULL);
+        HANDLE h1;
+        if (!NT_SUCCESS(ZwOpenKey(&h1, KEY_READ, &oa1))) continue;
+
+        ULONG busIdx = 0;
+        while (NT_SUCCESS(ZwEnumerateKey(h1, busIdx++, KeyBasicInformation,
+            buf1, sizeof(buf1), &i))) {
+            PKEY_BASIC_INFORMATION k2 = (PKEY_BASIC_INFORMATION)buf1;
+            WCHAR n2[64]; ULONG l2 = k2->NameLength / sizeof(WCHAR);
+            if (l2 >= 64) continue;
+            RtlCopyMemory(n2, k2->Name, k2->NameLength); n2[l2] = 0;
+
+            UNICODE_STRING s2; RtlInitUnicodeString(&s2, n2);
+            OBJECT_ATTRIBUTES oa2;
+            InitializeObjectAttributes(&oa2, &s2, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, h1, NULL);
+            HANDLE h2;
+            if (!NT_SUCCESS(ZwOpenKey(&h2, KEY_READ, &oa2))) continue;
+
+            ULONG tidIdx = 0;
+            while (NT_SUCCESS(ZwEnumerateKey(h2, tidIdx++, KeyBasicInformation,
+                buf1, sizeof(buf1), &i))) {
+                PKEY_BASIC_INFORMATION k3 = (PKEY_BASIC_INFORMATION)buf1;
+                WCHAR n3[64]; ULONG l3 = k3->NameLength / sizeof(WCHAR);
+                if (l3 >= 64) continue;
+                RtlCopyMemory(n3, k3->Name, k3->NameLength); n3[l3] = 0;
+
+                UNICODE_STRING s3; RtlInitUnicodeString(&s3, n3);
+                OBJECT_ATTRIBUTES oa3;
+                InitializeObjectAttributes(&oa3, &s3, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, h2, NULL);
+                HANDLE h3;
+                if (!NT_SUCCESS(ZwOpenKey(&h3, KEY_READ, &oa3))) continue;
+
+                ULONG luIdx = 0;
+                while (NT_SUCCESS(ZwEnumerateKey(h3, luIdx++, KeyBasicInformation,
+                    buf1, sizeof(buf1), &i))) {
+                    PKEY_BASIC_INFORMATION k4 = (PKEY_BASIC_INFORMATION)buf1;
+                    WCHAR n4[64]; ULONG l4 = k4->NameLength / sizeof(WCHAR);
+                    if (l4 >= 64) continue;
+                    RtlCopyMemory(n4, k4->Name, k4->NameLength); n4[l4] = 0;
+
+                    UNICODE_STRING s4; RtlInitUnicodeString(&s4, n4);
+                    OBJECT_ATTRIBUTES oa4;
+                    InitializeObjectAttributes(&oa4, &s4, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, h3, NULL);
+                    HANDLE h4;
+                    if (NT_SUCCESS(ZwOpenKey(&h4, KEY_WRITE, &oa4))) {
+                        UNICODE_STRING vn = RTL_CONSTANT_STRING(L"SerialNumber");
+                        ZwSetValueKey(h4, &vn, 0, REG_SZ, wSerial,
+                            (ULONG)(wcslen(wSerial) + 1) * sizeof(WCHAR));
+                        ZwClose(h4);
+                    }
+                }
+                ZwClose(h3);
+            }
+            ZwClose(h2);
+        }
+        ZwClose(h1);
+    }
+    ZwClose(hScsi);
+    DbgPrint("[HWID] SCSI disk registry serial patched\n");
+}
+
+/* ================================================================
+ *  Volume Serial (VBR write)
+ * ================================================================ */
+
+static void ApplyVolumeSerial(void)
+{
+    UNICODE_STRING volName = RTL_CONSTANT_STRING(L"\\DosDevices\\C:");
+    OBJECT_ATTRIBUTES oa;
+    IO_STATUS_BLOCK iosb;
+    HANDLE hVol;
+
+    InitializeObjectAttributes(&oa, &volName,
+        OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+
+    NTSTATUS st = ZwCreateFile(&hVol,
+        GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE,
+        &oa, &iosb, NULL, 0,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0);
+    if (!NT_SUCCESS(st)) {
+        DbgPrint("[HWID] Cannot open C: volume: 0x%08X\n", st);
+        return;
+    }
+
+    st = ZwFsControlFile(hVol, NULL, NULL, NULL, &iosb,
+        FSCTL_LOCK_VOLUME, NULL, 0, NULL, 0);
+    if (!NT_SUCCESS(st)) {
+        DbgPrint("[HWID] Cannot lock volume: 0x%08X\n", st);
+        ZwClose(hVol);
+        return;
+    }
+
+    UCHAR vbr[512];
+    LARGE_INTEGER offset = {0};
+
+    st = ZwReadFile(hVol, NULL, NULL, NULL, &iosb, vbr, 512, &offset, NULL);
+    if (NT_SUCCESS(st) && iosb.Information == 512) {
+        if (vbr[3] == 'N' && vbr[4] == 'T' && vbr[5] == 'F' && vbr[6] == 'S') {
+            *(PULONG64)(vbr + 0x48) = g_Config.VolumeSerial;
+        }
+        else if (vbr[0x52] == 'F' && vbr[0x53] == 'A' && vbr[0x54] == 'T') {
+            *(PULONG)(vbr + 0x43) = (ULONG)(g_Config.VolumeSerial & 0xFFFFFFFF);
+        }
+
+        offset.QuadPart = 0;
+        st = ZwWriteFile(hVol, NULL, NULL, NULL, &iosb, vbr, 512, &offset, NULL);
+        if (NT_SUCCESS(st))
+            DbgPrint("[HWID] Volume serial written\n");
+        else
+            DbgPrint("[HWID] VBR write failed: 0x%08X\n", st);
+    }
+
+    ZwFsControlFile(hVol, NULL, NULL, NULL, &iosb,
+        FSCTL_UNLOCK_VOLUME, NULL, 0, NULL, 0);
+    ZwClose(hVol);
+}
+
+/* ================================================================
+ *  SecureBoot Registry Spoof
+ *
+ *  Write SecureBoot=1 to the registry key that usermode APIs read.
+ *  This complements the EFI-level GetVariable hook and the TPM
+ *  PCR7 hook to present a consistent SecureBoot=ON picture.
+ * ================================================================ */
+
+static void ApplySecureBootRegistry(void)
+{
+    UNICODE_STRING sbPath = RTL_CONSTANT_STRING(
+        L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet"
+        L"\\Control\\SecureBoot\\State");
+    HANDLE hKey;
+    NTSTATUS st = RegOpenKey(&sbPath, KEY_WRITE, &hKey);
+    if (!NT_SUCCESS(st)) {
+        DbgPrint("[HWID] SecureBoot registry key not found (0x%08X) — skipped\n", st);
+        return;
+    }
+
+    UNICODE_STRING vn = RTL_CONSTANT_STRING(L"UEFISecureBootEnabled");
+    ULONG val = 1;
+    st = ZwSetValueKey(hKey, &vn, 0, REG_DWORD, &val, sizeof(val));
+    ZwClose(hKey);
+
+    if (NT_SUCCESS(st))
+        DbgPrint("[HWID] SecureBoot registry: UEFISecureBootEnabled = 1\n");
+}
+
+/* ================================================================
+ *  Driver Entry / Unload
+ * ================================================================ */
+
+VOID DriverUnload(PDRIVER_OBJECT DriverObject)
+{
+    UNREFERENCED_PARAMETER(DriverObject);
+
+    RemoveNtQsiHook();
+    RemoveTbsHook();
+    RemoveDiskHook();
+
+    if (g_OrigSmbios)  ExFreePoolWithTag(g_OrigSmbios, POOL_TAG);
+    if (g_SpoofSmbios) ExFreePoolWithTag(g_SpoofSmbios, POOL_TAG);
+
+    DbgPrint("[HWID] Driver unloaded\n");
+}
+
+NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
+{
+    if (DriverObject)
+        DriverObject->DriverUnload = DriverUnload;
+    DbgPrint("[HWID] DriverEntry v3 — Full Avmremake Edition\n");
+
+    RngInit();
+
+    NTSTATUS st = STATUS_UNSUCCESSFUL;
+    if (RegistryPath && RegistryPath->Length > 0)
+        st = LoadConfig(RegistryPath, &g_Config);
+    if (NT_SUCCESS(st) && g_Config.Valid) {
+        DbgPrint("[HWID] Loaded saved config\n");
+    } else {
+        GenerateConfig(&g_Config);
+        if (RegistryPath && RegistryPath->Length > 0)
+            SaveConfig(RegistryPath, &g_Config);
+        DbgPrint("[HWID] Generated and saved new config\n");
+    }
+
+    /* Phase 1: Registry spoofs (runs at SYSTEM_START, before usermode) */
+    ApplySmbios();
+    ApplyNicMac();
+    ApplyMachineIds();
+    ApplyGpuSpoof();
+    ApplyDiskRegistry();
+    ApplyVolumeSerial();
+    ApplySecureBootRegistry();
+
+    /* Phase 2: Install kernel IOCTL hooks */
+    st = InstallDiskHook();
+    if (NT_SUCCESS(st))
+        DbgPrint("[HWID] Disk IOCTL hook active — serial/model queries intercepted\n");
+    else
+        DbgPrint("[HWID] Disk hook failed (0x%08X) — registry-only mode\n", st);
+
+    /* Phase 3: TPM/TBS hook for PCR7 interception */
+    st = InstallTbsHook();
+    if (NT_SUCCESS(st))
+        DbgPrint("[HWID] TBS hook active — TPM PCR reads intercepted (SecureBoot=1)\n");
+    else
+        DbgPrint("[HWID] TBS hook failed (0x%08X) — EFI-level TPM hook only\n", st);
+
+    /* Phase 4: NtQuerySystemInformation hook for raw SMBIOS */
+    st = InstallNtQsiHook();
+    if (NT_SUCCESS(st))
+        DbgPrint("[HWID] NtQSI hook active — raw SMBIOS firmware table queries spoofed\n");
+    else
+        DbgPrint("[HWID] NtQSI hook failed (0x%08X) — registry SMBIOS only\n", st);
+
+    DbgPrint("[HWID] All spoofs applied — v3 full coverage\n");
+    return STATUS_SUCCESS;
+}

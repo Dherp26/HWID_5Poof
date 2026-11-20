@@ -8,5 +8,6 @@ void *FindBySignature(void);
 void *FindByHob(void);
 void *FindByConfig(void);
 SMBIOS_STRUCTURE_TABLE *FindEntry(void);
+SMBIOS3_ENTRY_POINT *FindSmbios3Entry(void);
 
 #endif

@@ -5,5 +5,6 @@
 #include "utils.h"
 
 void SpoofEfiVariables(RNG_STATE *rng);
+void InstallSecureBootHook(void);
 
 #endif

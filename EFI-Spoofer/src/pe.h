@@ -98,6 +98,8 @@ typedef struct {
 
 #pragma pack(pop)
 
-#define IMAGE_DIRECTORY_ENTRY_EXPORT 0
+#define IMAGE_DIRECTORY_ENTRY_EXPORT    0
+#define IMAGE_DIRECTORY_ENTRY_IMPORT   1
+#define IMAGE_DIRECTORY_ENTRY_BASERELOC 5
 
 #endif

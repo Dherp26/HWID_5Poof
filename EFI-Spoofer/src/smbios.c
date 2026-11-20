@@ -13,10 +13,10 @@ UINT16 TableLength(SMBIOS_STRUCTURE_POINTER table)
     return (UINT16)((UINTN)ptr - (UINTN)table.Raw + 2);
 }
 
-SMBIOS_STRUCTURE_POINTER FindTableByType(SMBIOS_STRUCTURE_TABLE *entry, UINT8 type, UINTN index)
+SMBIOS_STRUCTURE_POINTER FindTableByTypeAddr(UINT64 tableAddr, UINT8 type, UINTN index)
 {
     SMBIOS_STRUCTURE_POINTER tbl;
-    tbl.Raw = (UINT8 *)((UINTN)entry->TableAddress);
+    tbl.Raw = (UINT8 *)((UINTN)tableAddr);
     if (!tbl.Raw)
         return tbl;
 
@@ -36,6 +36,11 @@ SMBIOS_STRUCTURE_POINTER FindTableByType(SMBIOS_STRUCTURE_TABLE *entry, UINT8 ty
     }
 
     return tbl;
+}
+
+SMBIOS_STRUCTURE_POINTER FindTableByType(SMBIOS_STRUCTURE_TABLE *entry, UINT8 type, UINTN index)
+{
+    return FindTableByTypeAddr((UINT64)entry->TableAddress, type, index);
 }
 
 UINTN StrSpaceLen(const char *text, UINTN maxLen)

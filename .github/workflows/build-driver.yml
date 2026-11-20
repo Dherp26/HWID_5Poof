@@ -1,0 +1,143 @@
+name: Build Kernel Driver + Mapper
+
+on:
+  push:
+    paths:
+      - 'Kernel-Driver/**'
+  workflow_dispatch:
+
+jobs:
+  build-driver:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install WDK
+        run: |
+          $wdkUrl = "https://go.microsoft.com/fwlink/?linkid=2196230"
+          Write-Host "Downloading WDK..."
+          Invoke-WebRequest -Uri $wdkUrl -OutFile "$env:TEMP\wdksetup.exe"
+          Write-Host "Installing WDK..."
+          Start-Process -FilePath "$env:TEMP\wdksetup.exe" -ArgumentList "/quiet /norestart" -Wait
+          Write-Host "WDK installed"
+
+      - name: Setup VS Environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Build Driver (.sys)
+        working-directory: Kernel-Driver
+        run: |
+          $wdkRoot = "C:\Program Files (x86)\Windows Kits\10"
+          $wdkVersions = Get-ChildItem "$wdkRoot\Include" -Directory | Where-Object { $_.Name -match "^10\." } | Sort-Object Name -Descending
+          $wdkVer = $wdkVersions[0].Name
+          Write-Host "WDK Version: $wdkVer"
+
+          $incKm = "$wdkRoot\Include\$wdkVer\km"
+          $incCrt = "$wdkRoot\Include\$wdkVer\km\crt"
+          $incShared = "$wdkRoot\Include\$wdkVer\shared"
+          $libKm = "$wdkRoot\Lib\$wdkVer\km\x64"
+
+          if (-not (Test-Path "$incKm\ntddk.h")) {
+            Write-Error "ntddk.h not found!"
+            exit 1
+          }
+
+          New-Item -ItemType Directory -Force -Path build | Out-Null
+
+          Write-Host "Compiling driver..."
+          & cl.exe /kernel /D_AMD64_ /DAMD64 /D_WIN64 /DNTDDI_VERSION=0x0A000007 `
+            /GS- /Gy /Gz /W3 /WX- /Zi /O2 `
+            "/I$incKm" "/I$incCrt" "/I$incShared" `
+            /Fo"build\" /Fd"build\hwid_spoofer.pdb" `
+            /c src\driver.c
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+          Write-Host "Linking driver..."
+          & link.exe /DRIVER /SUBSYSTEM:NATIVE /ENTRY:DriverEntry `
+            "/LIBPATH:$libKm" `
+            /DEBUG /PDB:"build\hwid_spoofer.pdb" `
+            build\driver.obj `
+            ntoskrnl.lib hal.lib wdmsec.lib ntstrsafe.lib BufferOverflowFastFailK.lib `
+            /OUT:build\hwid_spoofer.sys
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+          Write-Host "Driver built!"
+          Get-Item build\hwid_spoofer.sys | Format-List Name, Length
+
+      - name: Build Mapper (.exe)
+        working-directory: Kernel-Driver
+        run: |
+          Write-Host "Compiling mapper..."
+          & cl.exe /O2 /W3 /D_AMD64_ /DUNICODE /D_UNICODE `
+            mapper\mapper.c `
+            /Fe"build\mapper.exe" `
+            /Fo"build\mapper.obj" `
+            /link ntdll.lib advapi32.lib
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "WARNING: Mapper build failed (non-critical)"
+          } else {
+            Write-Host "Mapper built!"
+            Get-Item build\mapper.exe | Format-List Name, Length
+          }
+
+      - name: Build Launcher (.exe)
+        working-directory: Kernel-Driver
+        run: |
+          Write-Host "Compiling launcher..."
+          & cl.exe /O2 /W3 /D_AMD64_ /DUNICODE /D_UNICODE `
+            launcher\launcher.c `
+            /Fe"build\launcher.exe" `
+            /Fo"build\launcher.obj" `
+            /link ntdll.lib advapi32.lib setupapi.lib iphlpapi.lib ole32.lib
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "WARNING: Launcher build failed (non-critical)"
+          } else {
+            Write-Host "Launcher built!"
+            Get-Item build\launcher.exe | Format-List Name, Length
+          }
+
+      - name: Self-sign with test certificate
+        working-directory: Kernel-Driver
+        run: |
+          $cert = New-SelfSignedCertificate `
+            -Type CodeSigningCert `
+            -Subject "CN=HWID Spoofer Test" `
+            -CertStoreLocation Cert:\CurrentUser\My `
+            -NotAfter (Get-Date).AddYears(5)
+
+          $wdkRoot = "C:\Program Files (x86)\Windows Kits\10"
+          $signtoolPaths = Get-ChildItem "$wdkRoot\bin" -Recurse -Filter "signtool.exe" | Where-Object { $_.FullName -match "x64" }
+          $signtool = $signtoolPaths[0].FullName
+
+          & $signtool sign /fd SHA256 /a /s My /n "HWID Spoofer Test" build\hwid_spoofer.sys
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "WARNING: Signing failed"
+          } else {
+            Write-Host "Driver signed with test certificate"
+          }
+          Export-Certificate -Cert $cert -FilePath build\HWIDTestCert.cer -Type CERT
+
+      - name: Package release
+        working-directory: Kernel-Driver
+        run: |
+          New-Item -ItemType Directory -Force -Path release | Out-Null
+          Copy-Item build\hwid_spoofer.sys release\
+          Copy-Item build\mapper.exe release\ -ErrorAction SilentlyContinue
+          Copy-Item build\launcher.exe release\ -ErrorAction SilentlyContinue
+          Copy-Item build\HWIDTestCert.cer release\ -ErrorAction SilentlyContinue
+          Copy-Item INSTALL.bat release\
+          Copy-Item UNINSTALL.bat release\
+          Copy-Item RESET.bat release\
+          Copy-Item LOAD.bat release\
+
+          if (Test-Path ..\Permanent-Spoofer\CHECK-HWID.bat) {
+            Copy-Item ..\Permanent-Spoofer\CHECK-HWID.bat release\
+          }
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: hwid-kernel-driver
+          path: Kernel-Driver/release/

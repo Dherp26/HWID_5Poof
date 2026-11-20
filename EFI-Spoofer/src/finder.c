@@ -87,21 +87,36 @@ void *FindByConfig(void)
     return 0;
 }
 
+SMBIOS3_ENTRY_POINT *FindSmbios3Entry(void)
+{
+    void *table = NULL;
+    EFI_STATUS status = LibGetSystemConfigurationTable(&Smbios3TableGuid, &table);
+    if (status == EFI_SUCCESS && table)
+        return (SMBIOS3_ENTRY_POINT *)table;
+    return NULL;
+}
+
 SMBIOS_STRUCTURE_TABLE *FindEntry(void)
 {
     SMBIOS_STRUCTURE_TABLE *addr;
 
-    addr = FindBySignature();
-    if (addr)
-        return addr;
-
     addr = FindByConfig();
-    if (addr)
+    if (addr) {
+        Print(L"[INFO] SMBIOS found via EFI config table\n");
         return addr;
+    }
 
     addr = FindByHob();
-    if (addr)
+    if (addr) {
+        Print(L"[INFO] SMBIOS found via HOB\n");
         return addr;
+    }
+
+    addr = FindBySignature();
+    if (addr) {
+        Print(L"[INFO] SMBIOS found via legacy scan (0xF0000)\n");
+        return addr;
+    }
 
     return 0;
 }

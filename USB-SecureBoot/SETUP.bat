@@ -94,7 +94,7 @@ echo  =============================================
 echo.
 echo    1. Boot from USB (F12)
 echo    2. hwid.efi runs automatically:
-echo       - Spoofs SMBIOS (random serials)
+echo       - Spoofs SMBIOS (full random, no Lenovo trace)
 echo       - Spoofs NIC MAC
 echo       - Spoofs Disk Identity
 echo       - Arms kernel hooks (disk/NIC/SMBIOS)
@@ -103,6 +103,8 @@ echo    4. Play Valorant
 echo.
 echo    Secure Boot stays ON the entire time!
 echo    No driver needed. No PostBoot needed.
+echo    Internal disk NOT modified - unplug USB to
+echo    boot normal Windows with original HWIDs.
 echo  =============================================
 echo.
 pause

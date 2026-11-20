@@ -83,6 +83,34 @@ struct _TCG2_PROTOCOL {
     TCG2_GET_RESULT GetResultOfSetActivePcrBanks;
 };
 
+/* TCG event log format constants */
+#define EV_EFI_BOOT_SERVICES_APPLICATION 0x80000003
+#define EV_SEPARATOR                     0x00000004
+#define TCG2_EVENT_LOG_FORMAT_TCG_2      0x00000002
+#define TCG2_EVENT_LOG_FORMAT_TCG_1_2    0x00000001
+
+#define TPM_ALG_SHA1   0x0004
+#define TPM_ALG_SHA256 0x000B
+
+/* TCG1 (SHA-1) event log entry */
+#pragma pack(push, 1)
+typedef struct {
+    UINT32 PCRIndex;
+    UINT32 EventType;
+    UINT8  Digest[20]; /* SHA-1 */
+    UINT32 EventSize;
+    /* UINT8 Event[EventSize] follows */
+} TCG_PCR_EVENT;
+
+/* TCG2 event header */
+typedef struct {
+    UINT32 PCRIndex;
+    UINT32 EventType;
+    UINT32 DigestCount;
+    /* TPMT_HA Digests[DigestCount] follows, then UINT32 EventSize, then event data */
+} TCG_PCR_EVENT2_HDR;
+#pragma pack(pop)
+
 #define TPM2_CC_READ_PUBLIC     0x00000173
 #define TPM2_CC_GET_CAPABILITY  0x0000017A
 #define TPM2_CC_PCR_READ        0x0000017E
@@ -103,8 +131,15 @@ static inline UINT32 Swap32(UINT32 v) {
 
 static TCG2_GET_CAPABILITY OrigGetCapability = NULL;
 static TCG2_SUBMIT_COMMAND OrigSubmitCommand = NULL;
+static TCG2_GET_EVENT_LOG OrigGetEventLog = NULL;
+static TCG2_HASH_LOG_EXTEND_EVENT OrigHashLogExtendEvent = NULL;
 static RNG_STATE *TpmRng = NULL;
 static UINT32 FakeManufacturerID = 0;
+
+/* Snapshot of the event log taken BEFORE hwid.efi was loaded */
+static EFI_PHYSICAL_ADDRESS CleanLogLocation = 0;
+static EFI_PHYSICAL_ADDRESS CleanLogLastEntry = 0;
+static BOOLEAN CleanLogCaptured = FALSE;
 
 static UINT32 KnownManufacturers[] = {
     0x49465800, // IFX  - Infineon
@@ -122,6 +157,49 @@ static EFI_STATUS EFIAPI HookedGetCapability(
     if (!EFI_ERROR(status) && Cap)
         Cap->ManufacturerID = FakeManufacturerID;
     return status;
+}
+
+/*
+ * Event log hook: return the snapshot taken before hwid.efi appeared
+ * in the log. This hides PreLoader + hwid.efi from Vanguard's
+ * measured boot verification.
+ */
+static EFI_STATUS EFIAPI HookedGetEventLog(
+    TCG2_PROTOCOL *This,
+    UINT32 EventLogFormat,
+    EFI_PHYSICAL_ADDRESS *EventLogLocation,
+    EFI_PHYSICAL_ADDRESS *EventLogLastEntry,
+    BOOLEAN *EventLogTruncated)
+{
+    if (CleanLogCaptured) {
+        if (EventLogLocation)
+            *EventLogLocation = CleanLogLocation;
+        if (EventLogLastEntry)
+            *EventLogLastEntry = CleanLogLastEntry;
+        if (EventLogTruncated)
+            *EventLogTruncated = FALSE;
+        return EFI_SUCCESS;
+    }
+    return OrigGetEventLog(This, EventLogFormat,
+                           EventLogLocation, EventLogLastEntry, EventLogTruncated);
+}
+
+/*
+ * Block new event log entries from being recorded after our snapshot.
+ * This prevents hwid.efi's chainload of bootmgfw.efi from adding
+ * entries that would show an abnormal boot path.
+ */
+static EFI_STATUS EFIAPI HookedHashLogExtendEvent(
+    TCG2_PROTOCOL *This,
+    UINT64 Flags,
+    EFI_PHYSICAL_ADDRESS DataToHash,
+    UINT64 DataToHashLen,
+    VOID *EfiTcgEvent)
+{
+    /* Silently succeed without actually extending */
+    (void)This; (void)Flags; (void)DataToHash;
+    (void)DataToHashLen; (void)EfiTcgEvent;
+    return EFI_SUCCESS;
 }
 
 static EFI_STATUS EFIAPI HookedSubmitCommand(
@@ -163,6 +241,9 @@ static EFI_STATUS EFIAPI HookedSubmitCommand(
             }
         }
     }
+    /* PCR_Read: don't randomize — keep real PCR values so Secure Boot
+       attestation looks normal to Vanguard */
+
     else if (cmdCode == TPM2_CC_READ_PUBLIC && respSize > 14) {
         UINT8  *data    = OutBuf + 10;
         UINT32  dataLen = respSize - 10;
@@ -175,32 +256,6 @@ static EFI_STATUS EFIAPI HookedSubmitCommand(
                 UINT32 keyStart = 10 + authPolSz + 6;
                 if (keyStart < pubSize)
                     RandomBytes(TpmRng, pub + keyStart, pubSize - keyStart);
-            }
-        }
-    }
-    else if (cmdCode == TPM2_CC_PCR_READ && respSize > 14) {
-        UINT8  *data    = OutBuf + 10;
-        UINT32  dataLen = respSize - 10;
-
-        if (dataLen >= 8) {
-            UINT32 selCount = Swap32(*(UINT32 *)(data + 4));
-            UINT32 off = 8;
-
-            for (UINT32 s = 0; s < selCount && off + 3 <= dataLen; s++) {
-                UINT8 selSz = data[off + 2];
-                off += 3 + selSz;
-            }
-
-            if (off + 4 <= dataLen) {
-                UINT32 dgCount = Swap32(*(UINT32 *)(data + off));
-                off += 4;
-                for (UINT32 d = 0; d < dgCount && off + 2 <= dataLen; d++) {
-                    UINT16 dgSz = (UINT16)(data[off] << 8 | data[off + 1]);
-                    off += 2;
-                    if (off + dgSz <= dataLen)
-                        RandomBytes(TpmRng, data + off, dgSz);
-                    off += dgSz;
-                }
             }
         }
     }
@@ -234,12 +289,41 @@ void SpoofTpm(RNG_STATE *rng)
     UINT32 origMfg = cap.ManufacturerID;
     Print(L"[INFO] TPM2 manufacturer: 0x%08x\n", origMfg);
 
+    /*
+     * Capture event log snapshot BEFORE we install hooks.
+     * At this point, only firmware + PreLoader are in the log.
+     * We'll serve this snapshot to callers, hiding hwid.efi and
+     * any images we chainload from the measured boot log.
+     */
+    OrigGetEventLog = tcg2->GetEventLog;
+    status = OrigGetEventLog(tcg2, TCG2_EVENT_LOG_FORMAT_TCG_2,
+                             &CleanLogLocation, &CleanLogLastEntry, NULL);
+    if (!EFI_ERROR(status) && CleanLogLocation != 0) {
+        CleanLogCaptured = TRUE;
+        Print(L"[DONE] Event log snapshot captured (clean state)\n");
+    } else {
+        status = OrigGetEventLog(tcg2, TCG2_EVENT_LOG_FORMAT_TCG_1_2,
+                                 &CleanLogLocation, &CleanLogLastEntry, NULL);
+        if (!EFI_ERROR(status) && CleanLogLocation != 0) {
+            CleanLogCaptured = TRUE;
+            Print(L"[DONE] Event log snapshot captured (TCG 1.2 format)\n");
+        } else {
+            Print(L"[WARN] Could not capture event log snapshot\n");
+        }
+    }
+
+    /* Install all hooks */
     OrigGetCapability = tcg2->GetCapability;
     tcg2->GetCapability = HookedGetCapability;
 
     OrigSubmitCommand = tcg2->SubmitCommand;
     tcg2->SubmitCommand = HookedSubmitCommand;
 
-    Print(L"[DONE] TPM2: 0x%08x -> 0x%08x\n", origMfg, FakeManufacturerID);
-    Print(L"[DONE] Hooked: GetCapability, SubmitCommand (ReadPublic/PCR_Read)\n");
+    tcg2->GetEventLog = HookedGetEventLog;
+
+    OrigHashLogExtendEvent = tcg2->HashLogExtendEvent;
+    tcg2->HashLogExtendEvent = HookedHashLogExtendEvent;
+
+    Print(L"[DONE] TPM2: mfg 0x%08x -> 0x%08x\n", origMfg, FakeManufacturerID);
+    Print(L"[DONE] Hooked: GetCapability, SubmitCommand, GetEventLog, HashLogExtendEvent\n");
 }
