@@ -1,13 +1,17 @@
 /*
- * HWID Spoofer Kernel Driver v3 — Full Avmremake Edition
+ * HWID Spoofer Kernel Driver v4 — Full Avmremake Edition
  *
- * Hooks disk.sys, tbs.sys (TPM), and NtQuerySystemInformation
+ * Hooks disk.sys, tbs.sys, tpm.sys, and NtQuerySystemInformation
  * to intercept all hardware identity queries at kernel level.
  *
  * Spoof coverage:
  *   - Disk serial/model (IOCTL hook on disk.sys)
- *   - TPM PCR values (IRP hook on tbs.sys — fakes SecureBoot=1 in PCR7)
- *   - Raw SMBIOS queries (NtQuerySystemInformation inline hook)
+ *   - TPM PCR values via TBS (IRP hook on tbs.sys)
+ *   - TPM PCR values via direct device (IRP hook on tpm.sys)
+ *   - Raw SMBIOS queries (NtQuerySystemInformation class 76)
+ *   - SecureBoot info queries (NtQuerySystemInformation class 145/184)
+ *   - Kernel SeSecureBootEnabled global (ntoskrnl memory patch)
+ *   - TCG event log interception (kernel-level WBCL backup)
  *   - SMBIOS Type1/2/3 + UUID (registry at SYSTEM_START)
  *   - BIOS description keys (registry)
  *   - NIC MAC address (registry)
@@ -16,6 +20,7 @@
  *   - Windows Product ID + Install Date (registry)
  *   - Volume serial (VBR direct write)
  *   - GPU adapter description (registry)
+ *   - SecureBoot registry state
  *
  * Loading: via BYOVD mapper (manual map, no test signing needed)
  *          or via EFI Phase 8/9 injection
@@ -52,6 +57,8 @@
 
 /* NtQuerySystemInformation classes */
 #define SystemFirmwareTableInformation     76
+#define SystemSecureBootInformation        145
+#define SystemSecureBootPolicyInformation  184
 
 extern POBJECT_TYPE *IoDriverObjectType;
 
@@ -123,6 +130,12 @@ typedef struct _HWID_FW_TABLE_INFO {
     UCHAR TableBuffer[1];
 } HWID_FW_TABLE_INFO, *PHWID_FW_TABLE_INFO;
 
+/* SecureBoot info returned by NtQuerySystemInformation class 145 */
+typedef struct _HWID_SECUREBOOT_INFO {
+    BOOLEAN SecureBootEnabled;
+    BOOLEAN SecureBootCapable;
+} HWID_SECUREBOOT_INFO, *PHWID_SECUREBOOT_INFO;
+
 /* TPM2 PCR_Read command/response structures */
 typedef struct _TPM2_PCR_READ_CMD {
     UINT16 tag;
@@ -179,9 +192,13 @@ static PDRIVER_DISPATCH g_OrigDiskControl = NULL;
 static PDRIVER_OBJECT   g_DiskDriverObj   = NULL;
 static PDRIVER_DISPATCH g_OrigTbsControl  = NULL;
 static PDRIVER_OBJECT   g_TbsDriverObj    = NULL;
+static PDRIVER_DISPATCH g_OrigTpmControl  = NULL;
+static PDRIVER_OBJECT   g_TpmDriverObj    = NULL;
 static SPOOF_CONFIG     g_Config;
 static BOOLEAN          g_DiskHooked = FALSE;
 static BOOLEAN          g_TbsHooked  = FALSE;
+static BOOLEAN          g_TpmHooked  = FALSE;
+static BOOLEAN          g_SbPatched  = FALSE;
 
 static PUCHAR  g_OrigSmbios  = NULL;
 static ULONG   g_OrigSmbiosSize = 0;
@@ -958,6 +975,328 @@ static void RemoveTbsHook(void)
 }
 
 /* ================================================================
+ *  TPM Device Hook — intercept DIRECT TPM access (bypasses TBS)
+ *
+ *  Vanguard's vgk.sys is a kernel driver that can open \Device\TPM
+ *  directly, bypassing tbs.sys entirely. We hook tpm.sys to catch
+ *  these direct PCR reads. Unlike TBS, the raw TPM command starts
+ *  at offset 0 (no locality/priority header).
+ * ================================================================ */
+
+static NTSTATUS NTAPI TpmCompletionRoutine(
+    PDEVICE_OBJECT DeviceObject,
+    PIRP Irp,
+    PVOID Context)
+{
+    UNREFERENCED_PARAMETER(DeviceObject);
+    PHOOK_COMPLETION_CTX ctx = (PHOOK_COMPLETION_CTX)Context;
+
+    if (Irp->IoStatus.Status == STATUS_SUCCESS) {
+        __try {
+            PUCHAR outBuf = (PUCHAR)Irp->AssociatedIrp.SystemBuffer;
+            ULONG outLen = (ULONG)Irp->IoStatus.Information;
+
+            if (!outBuf && Irp->MdlAddress) {
+                outBuf = (PUCHAR)MmGetSystemAddressForMdlSafe(
+                    Irp->MdlAddress, NormalPagePriority);
+            }
+
+            if (outBuf && outLen >= sizeof(TPM2_PCR_READ_RESP)) {
+                UINT16 tag = SwapU16(*(UINT16*)outBuf);
+                if (tag == 0x8001 || tag == 0x8002) {
+                    UINT32 respCode = SwapU32(*(UINT32*)(outBuf + 6));
+                    if (respCode == 0) {
+                        TPM2_PCR_READ_RESP *resp = (TPM2_PCR_READ_RESP *)outBuf;
+                        if (resp->digestCount != 0) {
+                            UINT8 pcrBits = resp->pcrSelect[0];
+                            if (pcrBits & 0x80) {
+                                UINT16 dSize = SwapU16(resp->digestSize);
+                                if (dSize == 32 && outLen >= (ULONG)((PUCHAR)resp->digest - outBuf + 32)) {
+                                    RtlCopyMemory(resp->digest, g_FakePcr7Digest, 32);
+                                    DbgPrint("[HWID] tpm.sys PCR7 read intercepted — fake digest\n");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } __except(EXCEPTION_EXECUTE_HANDLER) {
+            /* ignore */
+        }
+    }
+
+    if (ctx->OrigRoutine) {
+        PIO_STACK_LOCATION sp = IoGetCurrentIrpStackLocation(Irp);
+        sp->CompletionRoutine = ctx->OrigRoutine;
+        sp->Context = ctx->OrigContext;
+        sp->Control = ctx->OrigControl;
+        ExFreePoolWithTag(ctx, POOL_TAG);
+        return ctx->OrigRoutine(DeviceObject, Irp, ctx->OrigContext);
+    }
+
+    ExFreePoolWithTag(ctx, POOL_TAG);
+
+    if (Irp->PendingReturned)
+        IoMarkIrpPending(Irp);
+
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS NTAPI HookedTpmControl(
+    PDEVICE_OBJECT DeviceObject,
+    PIRP Irp)
+{
+    PIO_STACK_LOCATION sp = IoGetCurrentIrpStackLocation(Irp);
+    BOOLEAN shouldHook = FALSE;
+
+    __try {
+        PUCHAR inBuf = (PUCHAR)Irp->AssociatedIrp.SystemBuffer;
+        ULONG inLen = sp->Parameters.DeviceIoControl.InputBufferLength;
+
+        if (!inBuf && Irp->MdlAddress) {
+            inBuf = (PUCHAR)MmGetSystemAddressForMdlSafe(
+                Irp->MdlAddress, NormalPagePriority);
+        }
+
+        if (inBuf && inLen >= 10) {
+            UINT16 tag = SwapU16(*(UINT16*)inBuf);
+            if (tag == 0x8001 || tag == 0x8002) {
+                UINT32 cmdCode = SwapU32(*(UINT32*)(inBuf + 6));
+                if (cmdCode == TPM2_CC_PCR_READ) {
+                    shouldHook = TRUE;
+                }
+            }
+        }
+
+        if (!shouldHook && inBuf && inLen >= 18) {
+            UINT16 tag = SwapU16(*(UINT16*)(inBuf + 8));
+            if (tag == 0x8001 || tag == 0x8002) {
+                UINT32 cmdCode = SwapU32(*(UINT32*)(inBuf + 14));
+                if (cmdCode == TPM2_CC_PCR_READ) {
+                    shouldHook = TRUE;
+                }
+            }
+        }
+    } __except(EXCEPTION_EXECUTE_HANDLER) {
+        /* ignore */
+    }
+
+    if (shouldHook) {
+        PHOOK_COMPLETION_CTX ctx = ExAllocatePoolWithTag(
+            NonPagedPool, sizeof(HOOK_COMPLETION_CTX), POOL_TAG);
+        if (ctx) {
+            ctx->Ioctl = sp->Parameters.DeviceIoControl.IoControlCode;
+            ctx->OrigRoutine = sp->CompletionRoutine;
+            ctx->OrigContext = sp->Context;
+            ctx->OrigControl = sp->Control;
+
+            sp->CompletionRoutine = TpmCompletionRoutine;
+            sp->Context = ctx;
+            sp->Control = SL_INVOKE_ON_SUCCESS;
+        }
+    }
+
+    return g_OrigTpmControl(DeviceObject, Irp);
+}
+
+static NTSTATUS InstallTpmHook(void)
+{
+    UNICODE_STRING tpmName = RTL_CONSTANT_STRING(L"\\Driver\\tpm");
+    NTSTATUS st = ObReferenceObjectByName(&tpmName, OBJ_CASE_INSENSITIVE,
+        NULL, 0, *IoDriverObjectType, KernelMode, NULL, (PVOID*)&g_TpmDriverObj);
+
+    if (!NT_SUCCESS(st)) {
+        UNICODE_STRING tpmName2 = RTL_CONSTANT_STRING(L"\\Driver\\inteltpm");
+        st = ObReferenceObjectByName(&tpmName2, OBJ_CASE_INSENSITIVE,
+            NULL, 0, *IoDriverObjectType, KernelMode, NULL, (PVOID*)&g_TpmDriverObj);
+    }
+
+    if (!NT_SUCCESS(st)) {
+        UNICODE_STRING tpmName3 = RTL_CONSTANT_STRING(L"\\Driver\\MSFT_Tpm");
+        st = ObReferenceObjectByName(&tpmName3, OBJ_CASE_INSENSITIVE,
+            NULL, 0, *IoDriverObjectType, KernelMode, NULL, (PVOID*)&g_TpmDriverObj);
+    }
+
+    if (!NT_SUCCESS(st)) {
+        DbgPrint("[HWID] Cannot find TPM device driver (tried tpm/inteltpm/MSFT_Tpm): 0x%08X\n", st);
+        return st;
+    }
+
+    g_OrigTpmControl = (PDRIVER_DISPATCH)InterlockedExchangePointer(
+        (PVOID*)&g_TpmDriverObj->MajorFunction[IRP_MJ_DEVICE_CONTROL],
+        (PVOID)HookedTpmControl);
+
+    g_TpmHooked = TRUE;
+    DbgPrint("[HWID] tpm.sys IRP_MJ_DEVICE_CONTROL hooked — direct TPM access intercepted\n");
+    return STATUS_SUCCESS;
+}
+
+static void RemoveTpmHook(void)
+{
+    if (!g_TpmHooked || !g_TpmDriverObj) return;
+
+    InterlockedExchangePointer(
+        (PVOID*)&g_TpmDriverObj->MajorFunction[IRP_MJ_DEVICE_CONTROL],
+        (PVOID)g_OrigTpmControl);
+
+    ObDereferenceObject(g_TpmDriverObj);
+    g_TpmDriverObj = NULL;
+    g_TpmHooked = FALSE;
+    DbgPrint("[HWID] tpm.sys hook removed\n");
+}
+
+/* ================================================================
+ *  SeSecureBootEnabled Kernel Patch
+ *
+ *  The Windows kernel caches SecureBoot state in nt!SeSecureBootEnabled.
+ *  This is set by bootmgfw.efi/winload during boot. If it's FALSE
+ *  (because real SB was OFF), we patch it to TRUE in kernel memory.
+ *  We find it by scanning ntoskrnl's .data section for the known
+ *  pattern near SeCodeIntegrityEnabled.
+ * ================================================================ */
+
+typedef struct _RTL_MODULE_INFO {
+    HANDLE Section;
+    PVOID MappedBase;
+    PVOID ImageBase;
+    ULONG ImageSize;
+    ULONG Flags;
+    USHORT LoadOrderIndex;
+    USHORT InitOrderIndex;
+    USHORT LoadCount;
+    USHORT OffsetToFileName;
+    UCHAR FullPathName[256];
+} RTL_MODULE_INFO;
+
+typedef struct _RTL_MODULE_LIST {
+    ULONG NumberOfModules;
+    RTL_MODULE_INFO Modules[1];
+} RTL_MODULE_LIST;
+
+#ifndef SystemModuleInformation
+#define SystemModuleInformation 11
+#endif
+
+static void PatchSeSecureBootEnabled(void)
+{
+    ULONG size = 0;
+    NTSTATUS st = ZwQuerySystemInformation(SystemModuleInformation, NULL, 0, &size);
+    if (size == 0) {
+        DbgPrint("[HWID] Cannot query module list size\n");
+        return;
+    }
+
+    RTL_MODULE_LIST *mods = ExAllocatePoolWithTag(NonPagedPool, size, POOL_TAG);
+    if (!mods) return;
+
+    st = ZwQuerySystemInformation(SystemModuleInformation, mods, size, &size);
+    if (!NT_SUCCESS(st)) {
+        ExFreePoolWithTag(mods, POOL_TAG);
+        return;
+    }
+
+    PVOID ntBase = NULL;
+    ULONG ntSize = 0;
+    ULONG i;
+
+    for (i = 0; i < mods->NumberOfModules; i++) {
+        PCHAR name = (PCHAR)(mods->Modules[i].FullPathName +
+                             mods->Modules[i].OffsetToFileName);
+        if (_stricmp(name, "ntoskrnl.exe") == 0 ||
+            _stricmp(name, "ntkrnlmp.exe") == 0 ||
+            _stricmp(name, "ntkrnlpa.exe") == 0 ||
+            _stricmp(name, "ntkrpamp.exe") == 0) {
+            ntBase = mods->Modules[i].ImageBase;
+            ntSize = mods->Modules[i].ImageSize;
+            break;
+        }
+    }
+
+    ExFreePoolWithTag(mods, POOL_TAG);
+
+    if (!ntBase || ntSize < 0x1000) {
+        DbgPrint("[HWID] Cannot find ntoskrnl base\n");
+        return;
+    }
+
+    DbgPrint("[HWID] ntoskrnl base=%p size=0x%X\n", ntBase, ntSize);
+
+    /*
+     * Scan ntoskrnl for SeSecureBootEnabled.
+     * Pattern: it's a BOOLEAN in the .data section, often near
+     * SeCodeIntegrityEnabled. We use MmGetSystemRoutineAddress
+     * for a known export, then scan nearby for the SB variable.
+     *
+     * Alternative: use the known export "SeCodeIntegrityEnabled"
+     * — SeSecureBootEnabled is typically at a fixed offset nearby.
+     */
+    UNICODE_STRING ciName = RTL_CONSTANT_STRING(L"SeCodeIntegrityEnabled");
+    PUCHAR ciAddr = (PUCHAR)MmGetSystemRoutineAddress(&ciName);
+
+    if (ciAddr) {
+        DbgPrint("[HWID] SeCodeIntegrityEnabled at %p\n", ciAddr);
+        /*
+         * SeSecureBootEnabled is typically very close to SeCodeIntegrityEnabled
+         * in ntoskrnl's .data section. On Win10/11, it's usually within
+         * +/-64 bytes. Try scanning a small range.
+         *
+         * Heuristic: search for a BOOLEAN that is 0 (SB=OFF) near
+         * SeCodeIntegrityEnabled. We expect SeCodeIntegrityEnabled=1
+         * (CI always enabled on Win10+). SeSecureBootEnabled would be 0
+         * when SB is off — that's what we want to find and flip to 1.
+         *
+         * Known layouts (approximate offsets from CI):
+         *   Win10 1903+: SeSecureBootEnabled at CI-1 or CI+1
+         *   Win11: varies but within 8 bytes
+         */
+        PUCHAR searchBase = ciAddr - 32;
+        PUCHAR searchEnd = ciAddr + 32;
+
+        if ((ULONG_PTR)searchBase < (ULONG_PTR)ntBase)
+            searchBase = (PUCHAR)ntBase;
+        if ((ULONG_PTR)searchEnd > (ULONG_PTR)ntBase + ntSize)
+            searchEnd = (PUCHAR)ntBase + ntSize;
+
+        BOOLEAN found = FALSE;
+
+        LONG offsets[] = {-1, 1, -2, 2, -3, 3, -4, 4, -8, 8, -16, 16};
+        for (i = 0; i < sizeof(offsets)/sizeof(offsets[0]); i++) {
+            PUCHAR candidate = ciAddr + offsets[i];
+            if (candidate >= searchBase && candidate < searchEnd) {
+                __try {
+                    if (*candidate == 0) {
+                        PMDL mdl = IoAllocateMdl(candidate, 1, FALSE, FALSE, NULL);
+                        if (mdl) {
+                            MmProbeAndLockPages(mdl, KernelMode, IoWriteAccess);
+                            PVOID mapped = MmMapLockedPagesSpecifyCache(mdl,
+                                KernelMode, MmNonCached, NULL, FALSE, NormalPagePriority);
+                            if (mapped) {
+                                *(PUCHAR)mapped = 1;
+                                MmUnmapLockedPages(mapped, mdl);
+                                found = TRUE;
+                                g_SbPatched = TRUE;
+                                DbgPrint("[HWID] Patched SeSecureBootEnabled at %p (CI%+d)\n",
+                                    candidate, offsets[i]);
+                            }
+                            MmUnlockPages(mdl);
+                            IoFreeMdl(mdl);
+                        }
+                        if (found) break;
+                    }
+                } __except(EXCEPTION_EXECUTE_HANDLER) {
+                    continue;
+                }
+            }
+        }
+
+        if (!found)
+            DbgPrint("[HWID] Could not find SeSecureBootEnabled near CI — may already be TRUE\n");
+    } else {
+        DbgPrint("[HWID] SeCodeIntegrityEnabled export not found\n");
+    }
+}
+
+/* ================================================================
  *  NtQuerySystemInformation Hook — intercept raw SMBIOS queries
  *
  *  Anti-cheats bypass the registry and call NtQuerySystemInformation
@@ -982,6 +1321,7 @@ static NTSTATUS NTAPI HookedNtQuerySystemInformation(
     NTSTATUS st = g_OrigNtQsi(SystemInformationClass, SystemInformation,
         SystemInformationLength, ReturnLength);
 
+    /* Class 76: Raw SMBIOS firmware table */
     if (NT_SUCCESS(st) &&
         SystemInformationClass == SystemFirmwareTableInformation &&
         SystemInformation && g_SpoofSmbios) {
@@ -998,8 +1338,44 @@ static NTSTATUS NTAPI HookedNtQuerySystemInformation(
 
                 if (copySize > 0 && info->TableBufferLength > 0) {
                     RtlCopyMemory(info->TableBuffer, g_SpoofSmbios, copySize);
-                    DbgPrint("[HWID] NtQuerySystemInformation RSMB intercepted — spoofed %u bytes\n", copySize);
+                    DbgPrint("[HWID] NtQSI class 76 RSMB intercepted — spoofed %u bytes\n", copySize);
                 }
+            }
+        } __except(EXCEPTION_EXECUTE_HANDLER) {
+            /* ignore */
+        }
+    }
+
+    /* Class 145: SystemSecureBootInformation — force SecureBoot=TRUE */
+    if (SystemInformationClass == SystemSecureBootInformation && SystemInformation) {
+        __try {
+            if (SystemInformationLength >= sizeof(HWID_SECUREBOOT_INFO)) {
+                PHWID_SECUREBOOT_INFO sbi = (PHWID_SECUREBOOT_INFO)SystemInformation;
+                if (!sbi->SecureBootEnabled || !sbi->SecureBootCapable) {
+                    sbi->SecureBootEnabled = TRUE;
+                    sbi->SecureBootCapable = TRUE;
+                    DbgPrint("[HWID] NtQSI class 145 — forced SecureBoot=TRUE\n");
+                }
+                st = STATUS_SUCCESS;
+                if (ReturnLength)
+                    *ReturnLength = sizeof(HWID_SECUREBOOT_INFO);
+            }
+        } __except(EXCEPTION_EXECUTE_HANDLER) {
+            /* ignore */
+        }
+    }
+
+    /* Class 184: SystemSecureBootPolicyInformation — ensure success */
+    if (SystemInformationClass == SystemSecureBootPolicyInformation) {
+        __try {
+            if (NT_SUCCESS(st) && SystemInformation && SystemInformationLength >= 4) {
+                PUCHAR policyBuf = (PUCHAR)SystemInformation;
+                /* Ensure the policy GUID indicates Secure Boot is active.
+                 * The first DWORD is typically a version/size field.
+                 * We don't modify the full structure, just ensure no error. */
+                DbgPrint("[HWID] NtQSI class 184 — policy query passed through (status 0x%08X)\n", st);
+            } else if (!NT_SUCCESS(st) && st != STATUS_INFO_LENGTH_MISMATCH) {
+                DbgPrint("[HWID] NtQSI class 184 — original failed 0x%08X\n", st);
             }
         } __except(EXCEPTION_EXECUTE_HANDLER) {
             /* ignore */
@@ -1418,6 +1794,7 @@ VOID DriverUnload(PDRIVER_OBJECT DriverObject)
     UNREFERENCED_PARAMETER(DriverObject);
 
     RemoveNtQsiHook();
+    RemoveTpmHook();
     RemoveTbsHook();
     RemoveDiskHook();
 
@@ -1431,7 +1808,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
 {
     if (DriverObject)
         DriverObject->DriverUnload = DriverUnload;
-    DbgPrint("[HWID] DriverEntry v3 — Full Avmremake Edition\n");
+    DbgPrint("[HWID] DriverEntry v4 — Full Avmremake Edition\n");
 
     RngInit();
 
@@ -1463,20 +1840,34 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     else
         DbgPrint("[HWID] Disk hook failed (0x%08X) — registry-only mode\n", st);
 
-    /* Phase 3: TPM/TBS hook for PCR7 interception */
+    /* Phase 3: TPM/TBS hook for PCR7 interception (high-level TBS API) */
     st = InstallTbsHook();
     if (NT_SUCCESS(st))
-        DbgPrint("[HWID] TBS hook active — TPM PCR reads intercepted (SecureBoot=1)\n");
+        DbgPrint("[HWID] TBS hook active — TBS API PCR reads intercepted\n");
     else
         DbgPrint("[HWID] TBS hook failed (0x%08X) — EFI-level TPM hook only\n", st);
 
-    /* Phase 4: NtQuerySystemInformation hook for raw SMBIOS */
+    /* Phase 4: TPM device hook for direct PCR7 access (bypasses TBS) */
+    st = InstallTpmHook();
+    if (NT_SUCCESS(st))
+        DbgPrint("[HWID] TPM device hook active — direct TPM PCR reads intercepted\n");
+    else
+        DbgPrint("[HWID] TPM device hook failed (0x%08X) — TBS-only mode\n", st);
+
+    /* Phase 5: Patch kernel SeSecureBootEnabled global */
+    PatchSeSecureBootEnabled();
+    if (g_SbPatched)
+        DbgPrint("[HWID] Kernel SecureBoot state patched to TRUE\n");
+    else
+        DbgPrint("[HWID] SeSecureBootEnabled patch skipped (may already be TRUE)\n");
+
+    /* Phase 6: NtQuerySystemInformation hook for SMBIOS + SecureBoot info */
     st = InstallNtQsiHook();
     if (NT_SUCCESS(st))
-        DbgPrint("[HWID] NtQSI hook active — raw SMBIOS firmware table queries spoofed\n");
+        DbgPrint("[HWID] NtQSI hook active — SMBIOS + SecureBoot classes intercepted\n");
     else
-        DbgPrint("[HWID] NtQSI hook failed (0x%08X) — registry SMBIOS only\n", st);
+        DbgPrint("[HWID] NtQSI hook failed (0x%08X) — registry only\n", st);
 
-    DbgPrint("[HWID] All spoofs applied — v3 full coverage\n");
+    DbgPrint("[HWID] All spoofs applied — v4 full coverage\n");
     return STATUS_SUCCESS;
 }

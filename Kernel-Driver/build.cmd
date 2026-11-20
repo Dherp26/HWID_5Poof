@@ -3,7 +3,7 @@ setlocal enabledelayedexpansion
 :: Build hwid_spoofer.sys + mapper.exe
 :: Run from "x64 Native Tools Command Prompt for VS" or GitHub Actions
 
-echo === HWID Spoofer Kernel Driver v3 Build ===
+echo === HWID Spoofer Kernel Driver v4 Build ===
 echo.
 
 if not exist build mkdir build

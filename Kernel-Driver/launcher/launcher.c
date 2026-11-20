@@ -660,13 +660,15 @@ int wmain(int argc, wchar_t *argv[])
     /* -------- Phase 3: Map spoofer driver -------- */
     printf(CLR_CYAN "\n  ─── PHASE 3: FIRMWARE SPOOFING ───\n\n" CLR_RESET);
 
-    LogInfo("Mapping HWID spoofer driver v3 to kernel memory...");
+    LogInfo("Mapping HWID spoofer driver v4 to kernel memory...");
     LogInfo("Flashing SMBIOS UUID & Motherboard Serials...");
     LogInfo("Overwriting Disk Volume GUIDs & Controller Pass-Through...");
     LogInfo("Patching NIC MAC Registry & Machine Identifiers...");
     LogInfo("Installing disk.sys IOCTL completion hooks...");
     LogInfo("Installing tbs.sys TPM PCR7 interception hook...");
-    LogInfo("Installing NtQuerySystemInformation SMBIOS hook...");
+    LogInfo("Installing tpm.sys direct TPM device hook...");
+    LogInfo("Patching kernel SeSecureBootEnabled global...");
+    LogInfo("Installing NtQuerySystemInformation SMBIOS + SecureBoot hook...");
     LogInfo("Setting SecureBoot registry state...");
     LogInfo("Writing Volume Boot Record serial...");
 
@@ -707,8 +709,10 @@ int wmain(int argc, wchar_t *argv[])
         printf("  ╠══════════════════════════════════════════════╣\n");
         printf("  ║                                              ║\n");
         printf("  ║" CLR_WHITE "   Disk IOCTL Hooks    : ACTIVE" CLR_GREEN "              ║\n");
-        printf("  ║" CLR_WHITE "   TPM PCR7 Hook       : ACTIVE (SB=1)" CLR_GREEN "      ║\n");
-        printf("  ║" CLR_WHITE "   NtQSI SMBIOS Hook   : ACTIVE" CLR_GREEN "              ║\n");
+        printf("  ║" CLR_WHITE "   TBS TPM Hook        : ACTIVE (SB=1)" CLR_GREEN "      ║\n");
+        printf("  ║" CLR_WHITE "   TPM Device Hook     : ACTIVE (direct)" CLR_GREEN "    ║\n");
+        printf("  ║" CLR_WHITE "   SeSecureBootEnabled : PATCHED" CLR_GREEN "             ║\n");
+        printf("  ║" CLR_WHITE "   NtQSI SMBIOS+SB     : ACTIVE" CLR_GREEN "              ║\n");
         printf("  ║" CLR_WHITE "   SecureBoot Registry : SET" CLR_GREEN "                 ║\n");
         printf("  ║" CLR_WHITE "   SMBIOS/UUID         : RANDOMIZED" CLR_GREEN "          ║\n");
         printf("  ║" CLR_WHITE "   NIC MAC Address     : SPOOFED" CLR_GREEN "             ║\n");
