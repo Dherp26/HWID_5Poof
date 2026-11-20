@@ -14,12 +14,32 @@ jobs:
 
       - name: Install WDK
         run: |
-          $wdkUrl = "https://go.microsoft.com/fwlink/?linkid=2196230"
-          Write-Host "Downloading WDK..."
-          Invoke-WebRequest -Uri $wdkUrl -OutFile "$env:TEMP\wdksetup.exe"
-          Write-Host "Installing WDK..."
-          Start-Process -FilePath "$env:TEMP\wdksetup.exe" -ArgumentList "/quiet /norestart" -Wait
-          Write-Host "WDK installed"
+          # The online installer needs /features + to install headers/libs
+          $wdkUrl = "https://go.microsoft.com/fwlink/?linkid=2249371"
+          Write-Host "Downloading WDK installer..."
+          Invoke-WebRequest -Uri $wdkUrl -OutFile "$env:TEMP\wdksetup.exe" -UseBasicParsing
+          Write-Host "Installing WDK (this takes a few minutes)..."
+          Start-Process -FilePath "$env:TEMP\wdksetup.exe" -ArgumentList "/quiet","/norestart","/features","+" -Wait -NoNewWindow
+          Write-Host "WDK install finished"
+
+          # Verify headers exist
+          $wdkRoot = "C:\Program Files (x86)\Windows Kits\10"
+          $versions = Get-ChildItem "$wdkRoot\Include" -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -match "^10\." } | Sort-Object Name -Descending
+          if ($versions) {
+            $v = $versions[0].Name
+            Write-Host "WDK version found: $v"
+            if (Test-Path "$wdkRoot\Include\$v\km\ntddk.h") {
+              Write-Host "ntddk.h found — WDK ready"
+            } else {
+              Write-Host "WARNING: ntddk.h not found in km headers"
+              Get-ChildItem "$wdkRoot\Include\$v" -Directory | ForEach-Object { Write-Host "  $_" }
+            }
+          } else {
+            Write-Host "WARNING: No WDK version directories found"
+            if (Test-Path $wdkRoot) {
+              Get-ChildItem $wdkRoot -Directory | ForEach-Object { Write-Host "  $_" }
+            }
+          }
 
       - name: Setup VS Environment
         uses: ilammy/msvc-dev-cmd@v1
@@ -40,8 +60,19 @@ jobs:
           $libKm = "$wdkRoot\Lib\$wdkVer\km\x64"
 
           if (-not (Test-Path "$incKm\ntddk.h")) {
-            Write-Error "ntddk.h not found!"
-            exit 1
+            Write-Host "ntddk.h not at $incKm, searching..."
+            $found = Get-ChildItem "$wdkRoot\Include" -Recurse -Filter "ntddk.h" -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($found) {
+              Write-Host "Found at: $($found.DirectoryName)"
+              $incKm = $found.DirectoryName
+              $parentVer = Split-Path (Split-Path $incKm -Parent) -Leaf
+              $incCrt = "$wdkRoot\Include\$parentVer\km\crt"
+              $incShared = "$wdkRoot\Include\$parentVer\shared"
+              $libKm = "$wdkRoot\Lib\$parentVer\km\x64"
+            } else {
+              Write-Error "ntddk.h not found anywhere in WDK!"
+              exit 1
+            }
           }
 
           New-Item -ItemType Directory -Force -Path build | Out-Null
