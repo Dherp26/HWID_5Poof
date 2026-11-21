@@ -1055,17 +1055,24 @@ static DWORD WINAPI ThreadBootDriverInstall(LPVOID lpParam)
         LogFail(L"hwid_spoofer.sys extract gagal (not embedded?)");
         return 1;
     }
-    if (!ExtractResource(IDR_RTKIO_SYS, rtkioPath)) {
-        LogFail(L"rtkiow10x64.sys extract gagal (not embedded?)");
-        return 1;
-    }
+    ExtractResource(IDR_RTKIO_SYS, rtkioPath);
+
+    WCHAR nalPath[MAX_PATH];
+    swprintf_s(nalPath, MAX_PATH, L"%ssawaf64e.sys", tmpDir);
+    ExtractResource(IDR_NAL_SYS, nalPath);
+
     LogOk(L"Drivers extracted");
 
-    /* Phase 1: BYOVD */
+    /* Phase 1: BYOVD — try RTKIO first, fallback to NAL */
     LogInfo(L"Loading BYOVD...");
     BOOL vulnOk = TryLoadVulnDriver(tmpDir, L"rtkiow10x64.sys",
         RTKIO_SERVICE_NAME, RTKIO_DEVICE_NAME, VULN_RTKIO);
-    if (!vulnOk) { LogFail(L"BYOVD gagal"); goto cleanup_files; }
+    if (!vulnOk) {
+        LogInfo(L"RTKIO gagal, coba NAL (sawaf64e)...");
+        vulnOk = TryLoadVulnDriver(tmpDir, L"sawaf64e.sys",
+            NAL_SERVICE_NAME, NAL_DEVICE_NAME, VULN_NAL);
+    }
+    if (!vulnOk) { LogFail(L"BYOVD gagal (kedua driver)"); goto cleanup_files; }
     LogOk(L"BYOVD loaded");
 
     /* Phase 2: DTB */
@@ -1131,6 +1138,7 @@ static DWORD WINAPI ThreadBootDriverInstall(LPVOID lpParam)
 cleanup_files:
     DeleteFileW(spooferPath);
     DeleteFileW(rtkioPath);
+    DeleteFileW(nalPath);
     RemoveDirectoryW(tmpDir);
     return 0;
 }
@@ -1169,15 +1177,22 @@ static DWORD WINAPI ThreadPermanentSpoof(LPVOID lpParam)
         LogInfo(L"Embedded drivers detected — installing boot driver...");
         WCHAR tmpDir[MAX_PATH];
         GetTempDriverDir(tmpDir, MAX_PATH);
-        WCHAR spooferPath[MAX_PATH], rtkioPath[MAX_PATH];
+        WCHAR spooferPath[MAX_PATH], rtkioPath[MAX_PATH], nalPath2[MAX_PATH];
         swprintf_s(spooferPath, MAX_PATH, L"%shwid_spoofer.sys", tmpDir);
         swprintf_s(rtkioPath, MAX_PATH, L"%srtkiow10x64.sys", tmpDir);
+        swprintf_s(nalPath2, MAX_PATH, L"%ssawaf64e.sys", tmpDir);
 
-        BOOL drvOk = ExtractResource(IDR_SPOOFER_SYS, spooferPath) &&
-                     ExtractResource(IDR_RTKIO_SYS, rtkioPath);
+        BOOL drvOk = ExtractResource(IDR_SPOOFER_SYS, spooferPath);
+        ExtractResource(IDR_RTKIO_SYS, rtkioPath);
+        ExtractResource(IDR_NAL_SYS, nalPath2);
         if (drvOk) {
             BOOL vulnOk = TryLoadVulnDriver(tmpDir, L"rtkiow10x64.sys",
                 RTKIO_SERVICE_NAME, RTKIO_DEVICE_NAME, VULN_RTKIO);
+            if (!vulnOk) {
+                LogInfo(L"RTKIO gagal, coba NAL...");
+                vulnOk = TryLoadVulnDriver(tmpDir, L"sawaf64e.sys",
+                    NAL_SERVICE_NAME, NAL_DEVICE_NAME, VULN_NAL);
+            }
             if (vulnOk) {
                 g_DTB = FindDTB();
                 if (g_DTB) {
@@ -1207,6 +1222,7 @@ static DWORD WINAPI ThreadPermanentSpoof(LPVOID lpParam)
         }
         DeleteFileW(spooferPath);
         DeleteFileW(rtkioPath);
+        DeleteFileW(nalPath2);
         RemoveDirectoryW(tmpDir);
     }
 

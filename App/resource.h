@@ -3,7 +3,8 @@
 #define IDI_APPICON         100
 #define IDR_SPOOFER_SYS     101
 #define IDR_RTKIO_SYS       102
-#define IDR_AVATAR          103
+#define IDR_NAL_SYS         103
+#define IDR_AVATAR          104
 
 /* Menu / control IDs */
 #define IDC_TAB_SPOOFER     1001

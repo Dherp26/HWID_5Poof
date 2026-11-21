@@ -3,6 +3,7 @@
 /* Embedded driver files — packed into single exe */
 IDR_SPOOFER_SYS  RCDATA  "drivers\\hwid_spoofer.sys"
 IDR_RTKIO_SYS    RCDATA  "drivers\\rtkiow10x64.sys"
+IDR_NAL_SYS      RCDATA  "drivers\\sawaf64e.sys"
 
 /* Version info */
 1 VERSIONINFO

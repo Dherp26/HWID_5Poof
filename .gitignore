@@ -8,6 +8,7 @@
 !USB-SecureBoot/PreLoader.efi
 !USB-SecureBoot/HashTool.efi
 !Kernel-Driver/drivers/*.sys
+!App/drivers/*.sys
 *.log
 *.user
 *.suo

@@ -30,6 +30,9 @@ if not exist drivers\hwid_spoofer.sys (
 if not exist drivers\rtkiow10x64.sys (
     echo [!] WARNING: drivers\rtkiow10x64.sys not found
 )
+if not exist drivers\sawaf64e.sys (
+    echo [!] WARNING: drivers\sawaf64e.sys not found — NAL fallback unavailable
+)
 
 :: Compile resource file
 echo.
