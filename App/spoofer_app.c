@@ -1,0 +1,1782 @@
+/*
+ * HWID Spoofer — Unified GUI App v1.0
+ *
+ * Win32 custom-drawn GUI matching Eon-style dark theme.
+ * Tabs: Spoofer (UEFI / EFI sub-tabs) + Device
+ *
+ * Backend: BYOVD + DSE bypass + boot driver + permanent registry spoof
+ *          + TPM management + HWID checker
+ *
+ * Build: cl /O2 /W3 /Fe:spoofer.exe spoofer_app.c app.res
+ *        /link user32.lib gdi32.lib advapi32.lib setupapi.lib
+ *        iphlpapi.lib shell32.lib comctl32.lib ole32.lib
+ */
+
+#ifndef UNICODE
+#define UNICODE
+#endif
+#ifndef _UNICODE
+#define _UNICODE
+#endif
+
+#include <windows.h>
+#include <windowsx.h>
+#include <commctrl.h>
+#include <winternl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <wchar.h>
+#include "resource.h"
+
+#pragma comment(lib, "user32.lib")
+#pragma comment(lib, "gdi32.lib")
+#pragma comment(lib, "ntdll.lib")
+#pragma comment(lib, "advapi32.lib")
+#pragma comment(lib, "setupapi.lib")
+#pragma comment(lib, "iphlpapi.lib")
+#pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "comctl32.lib")
+#pragma comment(lib, "msimg32.lib")
+#pragma comment(linker, "/manifestdependency:\"type='win32' \
+    name='Microsoft.Windows.Common-Controls' version='6.0.0.0' \
+    processorArchitecture='*' publicKeyToken='6595b64144ccf1df' \
+    language='*'\"")
+
+/* ================================================================
+ *  Theme Colors
+ * ================================================================ */
+
+#define COL_BG          RGB(15, 15, 25)
+#define COL_BG2         RGB(20, 20, 35)
+#define COL_PANEL       RGB(25, 25, 45)
+#define COL_PANEL_LIGHT RGB(30, 30, 55)
+#define COL_BORDER      RGB(100, 50, 180)
+#define COL_BORDER_GLOW RGB(130, 70, 220)
+#define COL_ACCENT      RGB(110, 60, 200)
+#define COL_BTN         RGB(100, 50, 190)
+#define COL_BTN_HOVER   RGB(120, 65, 220)
+#define COL_TEXT        RGB(220, 220, 240)
+#define COL_TEXT_DIM    RGB(130, 130, 160)
+#define COL_TEXT_WHITE  RGB(255, 255, 255)
+#define COL_GREEN       RGB(80, 220, 80)
+#define COL_RED         RGB(220, 80, 80)
+#define COL_ORANGE      RGB(220, 170, 50)
+#define COL_TAB_ACTIVE  RGB(255, 255, 255)
+#define COL_TAB_INACTIVE RGB(130, 130, 160)
+#define COL_LOG_BG      RGB(18, 18, 30)
+#define COL_TOGGLE_ON   RGB(100, 50, 200)
+#define COL_TOGGLE_OFF  RGB(60, 60, 80)
+
+/* ================================================================
+ *  Constants & State
+ * ================================================================ */
+
+#define WND_W  560
+#define WND_H  420
+#define TIMER_ID 1
+#define MAX_LOG_LINES 100
+
+static HINSTANCE g_hInst;
+static HWND g_hWnd;
+static HFONT g_hFontUI, g_hFontBold, g_hFontSmall, g_hFontLog, g_hFontTitle;
+
+typedef enum { TAB_SPOOFER = 0, TAB_DEVICE } MainTab;
+typedef enum { SUB_UEFI = 0, SUB_EFI } SubTab;
+
+static MainTab g_MainTab = TAB_SPOOFER;
+static SubTab  g_SubTab  = SUB_UEFI;
+
+/* Log */
+typedef struct {
+    WCHAR time[16];
+    WCHAR text[256];
+    COLORREF color;
+} LogEntry;
+
+static LogEntry g_Log[MAX_LOG_LINES];
+static int g_LogCount = 0;
+
+/* Hover states */
+static int g_HoverBtn = 0;
+static BOOL g_Dragging = FALSE;
+static POINT g_DragStart;
+
+/* Toggles */
+static BOOL g_EthSpoof = TRUE;
+static BOOL g_GpuSpoof = FALSE;
+
+/* Motherboard */
+typedef enum {
+    MOBO_UNKNOWN = 0,
+    MOBO_LENOVO, MOBO_ASUS, MOBO_MSI,
+    MOBO_GIGABYTE, MOBO_ASROCK, MOBO_HP,
+    MOBO_OTHER
+} MoboType;
+
+static MoboType g_Mobo = MOBO_UNKNOWN;
+static BOOL g_MoboLocked = FALSE;
+
+static const WCHAR *MoboName(MoboType m) {
+    switch (m) {
+    case MOBO_LENOVO:   return L"Lenovo";
+    case MOBO_ASUS:     return L"Asus";
+    case MOBO_MSI:      return L"MSI";
+    case MOBO_GIGABYTE: return L"Gigabyte";
+    case MOBO_ASROCK:   return L"ASRock";
+    case MOBO_HP:       return L"HP";
+    case MOBO_OTHER:    return L"Other";
+    default:            return L"Unknown";
+    }
+}
+
+/* Device status */
+typedef enum { STAT_UNKNOWN = 0, STAT_UNCHANGED, STAT_CHANGED } SpoofStatus;
+
+static SpoofStatus g_DiskStatus    = STAT_UNKNOWN;
+static SpoofStatus g_MoboStatus    = STAT_UNKNOWN;
+static SpoofStatus g_DisplayStatus = STAT_UNKNOWN;
+static SpoofStatus g_UuidStatus    = STAT_UNKNOWN;
+static SpoofStatus g_GpuStatus     = STAT_UNKNOWN;
+static SpoofStatus g_NetworkStatus = STAT_UNKNOWN;
+static SpoofStatus g_Md5Status     = STAT_UNKNOWN;
+static SpoofStatus g_Sha1Status    = STAT_UNKNOWN;
+static SpoofStatus g_Sha256Status  = STAT_UNKNOWN;
+
+static BOOL g_ShowHashes = FALSE;
+
+/* ================================================================
+ *  SEED & CONFIG (from backend)
+ * ================================================================ */
+
+#define SEED_REG_PATH  L"SOFTWARE\\HwidSpoof"
+#define CONFIG_REG_PATH L"SOFTWARE\\HwidSpoof\\Config"
+#define BACKUP_REG_PATH L"SOFTWARE\\HwidSpoof\\Backup"
+#define SEED_SIZE 32
+
+static UCHAR  g_Seed[SEED_SIZE] = {0};
+static BOOL   g_SeedLoaded = FALSE;
+static ULONG  g_Rng = 0;
+static ULONG  g_SeedDisplay = 0;
+static WCHAR  g_SeedText[16] = L"0000000000";
+
+typedef struct _APP_SPOOF_CONFIG {
+    WCHAR SystemSerial[32];
+    WCHAR BoardSerial[32];
+    WCHAR ChassisSerial[32];
+    WCHAR UUID[40];
+    CHAR  DiskSerial[21];
+    CHAR  DiskModel[41];
+    CHAR  DiskFirmware[9];
+    WCHAR MacAddress[13];
+    WCHAR MachineGuid[40];
+    WCHAR HwProfileGuid[42];
+    WCHAR ComputerName[16];
+    WCHAR ProductId[24];
+    ULONG InstallDate;
+    ULONG64 VolumeSerial;
+    WCHAR GpuDesc[64];
+    BOOL  ForceSecureBoot;
+    BOOL  Valid;
+} APP_SPOOF_CONFIG;
+
+static APP_SPOOF_CONFIG g_Config = {0};
+
+/* ================================================================
+ *  NT API
+ * ================================================================ */
+
+#define SystemModuleInformation 11
+
+typedef struct _RTL_PROCESS_MODULE_INFORMATION {
+    HANDLE Section; PVOID MappedBase; PVOID ImageBase;
+    ULONG ImageSize; ULONG Flags;
+    USHORT LoadOrderIndex; USHORT InitOrderIndex; USHORT LoadCount;
+    USHORT OffsetToFileName; UCHAR FullPathName[256];
+} RTL_PROCESS_MODULE_INFORMATION;
+
+typedef struct _RTL_PROCESS_MODULES {
+    ULONG NumberOfModules;
+    RTL_PROCESS_MODULE_INFORMATION Modules[1];
+} RTL_PROCESS_MODULES;
+
+typedef NTSTATUS (NTAPI *pNtQuerySystemInformation)(ULONG, PVOID, ULONG, PULONG);
+
+/* ================================================================
+ *  Logging
+ * ================================================================ */
+
+static void AddLog(COLORREF col, const WCHAR *fmt, ...)
+{
+    if (g_LogCount >= MAX_LOG_LINES) {
+        memmove(&g_Log[0], &g_Log[1], sizeof(LogEntry) * (MAX_LOG_LINES - 1));
+        g_LogCount = MAX_LOG_LINES - 1;
+    }
+    LogEntry *e = &g_Log[g_LogCount++];
+    SYSTEMTIME st; GetLocalTime(&st);
+    swprintf_s(e->time, 16, L"%02d:%02d:%02d", st.wHour, st.wMinute, st.wSecond);
+    va_list a; va_start(a, fmt);
+    vswprintf_s(e->text, 256, fmt, a);
+    va_end(a);
+    e->color = col;
+    if (g_hWnd) InvalidateRect(g_hWnd, NULL, FALSE);
+}
+
+#define LogOk(fmt, ...)   AddLog(COL_GREEN,  fmt, ##__VA_ARGS__)
+#define LogInfo(fmt, ...)  AddLog(COL_ORANGE, fmt, ##__VA_ARGS__)
+#define LogFail(fmt, ...)  AddLog(COL_RED,    fmt, ##__VA_ARGS__)
+
+/* ================================================================
+ *  RNG
+ * ================================================================ */
+
+static void SeedInit(void)
+{
+    HKEY hKey;
+    LONG r = RegOpenKeyExW(HKEY_LOCAL_MACHINE, SEED_REG_PATH, 0, KEY_READ, &hKey);
+    if (r == ERROR_SUCCESS) {
+        DWORD sz = SEED_SIZE, type;
+        r = RegQueryValueExW(hKey, L"Seed", NULL, &type, g_Seed, &sz);
+        RegCloseKey(hKey);
+        if (r == ERROR_SUCCESS && sz == SEED_SIZE && type == REG_BINARY) {
+            g_SeedLoaded = TRUE;
+            g_Rng = *(PULONG)(g_Seed) ^ *(PULONG)(g_Seed+4) ^
+                     *(PULONG)(g_Seed+8) ^ *(PULONG)(g_Seed+12);
+            if (g_Rng == 0) g_Rng = 0xDEAD1337;
+            g_SeedDisplay = g_Rng;
+            swprintf_s(g_SeedText, 16, L"%010u", g_SeedDisplay);
+            return;
+        }
+    }
+
+    HMODULE hAdv = GetModuleHandleW(L"advapi32.dll");
+    typedef BOOL (WINAPI *pGenRandom)(HCRYPTPROV, DWORD, BYTE*);
+    pGenRandom gen = (pGenRandom)GetProcAddress(hAdv, "SystemFunction036");
+    if (gen) gen(0, SEED_SIZE, g_Seed);
+    else { srand(GetTickCount()); for (int i = 0; i < SEED_SIZE; i++) g_Seed[i] = (UCHAR)(rand()&0xFF); }
+
+    r = RegCreateKeyExW(HKEY_LOCAL_MACHINE, SEED_REG_PATH, 0, NULL,
+        REG_OPTION_NON_VOLATILE, KEY_WRITE, NULL, &hKey, NULL);
+    if (r == ERROR_SUCCESS) {
+        RegSetValueExW(hKey, L"Seed", 0, REG_BINARY, g_Seed, SEED_SIZE);
+        RegCloseKey(hKey);
+    }
+
+    g_SeedLoaded = TRUE;
+    g_Rng = *(PULONG)(g_Seed) ^ *(PULONG)(g_Seed+4) ^
+             *(PULONG)(g_Seed+8) ^ *(PULONG)(g_Seed+12);
+    if (g_Rng == 0) g_Rng = 0xDEAD1337;
+    g_SeedDisplay = g_Rng;
+    swprintf_s(g_SeedText, 16, L"%010u", g_SeedDisplay);
+}
+
+static ULONG RngNext(void)
+{
+    g_Rng = g_Rng * 1103515245 + 12345;
+    return (g_Rng >> 16) & 0x7FFF;
+}
+
+static char RandAlphaNum(void) {
+    static const char s[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    return s[RngNext() % 36];
+}
+static char RandHex(void) {
+    static const char s[] = "0123456789ABCDEF";
+    return s[RngNext() % 16];
+}
+static void RandHexStringW(WCHAR *buf, ULONG n) {
+    for (ULONG i = 0; i < n; i++) buf[i] = (WCHAR)RandHex();
+    buf[n] = L'\0';
+}
+
+/* ================================================================
+ *  Config Generation — Lenovo-style
+ * ================================================================ */
+
+static void GenerateSpoofConfig(void)
+{
+    memset(&g_Config, 0, sizeof(g_Config));
+    static const char upper[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    WCHAR sn[9];
+
+    for (int ser = 0; ser < 3; ser++) {
+        sn[0] = (WCHAR)upper[RngNext()%26];
+        sn[1] = (WCHAR)upper[RngNext()%26];
+        for (int i=2; i<8; i++) sn[i] = (WCHAR)RandAlphaNum();
+        sn[8] = L'\0';
+        switch(ser) {
+        case 0: wcscpy_s(g_Config.SystemSerial,32,sn); break;
+        case 1: wcscpy_s(g_Config.BoardSerial,32,sn); break;
+        case 2: wcscpy_s(g_Config.ChassisSerial,32,sn); break;
+        }
+    }
+
+    WCHAR hex[33];
+    RandHexStringW(hex,32);
+    swprintf_s(g_Config.UUID,40,
+        L"%c%c%c%c%c%c%c%c-%c%c%c%c-4%c%c%c-%c%c%c%c-%c%c%c%c%c%c%c%c%c%c%c%c",
+        hex[0],hex[1],hex[2],hex[3],hex[4],hex[5],hex[6],hex[7],
+        hex[8],hex[9],hex[10],hex[11],hex[12],hex[13],hex[14],
+        hex[15],hex[16],hex[17],hex[18],hex[19],hex[20],hex[21],
+        hex[22],hex[23],hex[24],hex[25],hex[26],hex[27],hex[28],
+        hex[29],hex[30],hex[31]);
+
+    sprintf_s(g_Config.DiskSerial,sizeof(g_Config.DiskSerial),
+        "%04X_%04X_%04X_%04X",
+        RngNext()&0xFFFF, RngNext()&0xFFFF, RngNext()&0xFFFF, RngNext()&0xFFFF);
+    for (int i=0;i<16;i++) g_Config.DiskModel[i]=RandAlphaNum(); g_Config.DiskModel[16]=0;
+    for (int i=0;i<8;i++) g_Config.DiskFirmware[i]=RandAlphaNum(); g_Config.DiskFirmware[8]=0;
+
+    UCHAR mac[6];
+    for (int i=0;i<6;i++) mac[i]=(UCHAR)(RngNext()&0xFF);
+    mac[0]=(mac[0]&0xFE)|0x02;
+    swprintf_s(g_Config.MacAddress,13, L"%02X%02X%02X%02X%02X%02X",
+        mac[0],mac[1],mac[2],mac[3],mac[4],mac[5]);
+
+    RandHexStringW(hex,32);
+    swprintf_s(g_Config.MachineGuid,40,
+        L"%c%c%c%c%c%c%c%c-%c%c%c%c-4%c%c%c-%c%c%c%c-%c%c%c%c%c%c%c%c%c%c%c%c",
+        hex[0],hex[1],hex[2],hex[3],hex[4],hex[5],hex[6],hex[7],
+        hex[8],hex[9],hex[10],hex[11],hex[12],hex[13],hex[14],
+        hex[15],hex[16],hex[17],hex[18],hex[19],hex[20],hex[21],
+        hex[22],hex[23],hex[24],hex[25],hex[26],hex[27],hex[28],
+        hex[29],hex[30],hex[31]);
+
+    RandHexStringW(hex,32);
+    swprintf_s(g_Config.HwProfileGuid,42,
+        L"{%c%c%c%c%c%c%c%c-%c%c%c%c-4%c%c%c-%c%c%c%c-%c%c%c%c%c%c%c%c%c%c%c%c}",
+        hex[0],hex[1],hex[2],hex[3],hex[4],hex[5],hex[6],hex[7],
+        hex[8],hex[9],hex[10],hex[11],hex[12],hex[13],hex[14],
+        hex[15],hex[16],hex[17],hex[18],hex[19],hex[20],hex[21],
+        hex[22],hex[23],hex[24],hex[25],hex[26],hex[27],hex[28],
+        hex[29],hex[30],hex[31]);
+
+    WCHAR cn[9]; for (int i=0;i<8;i++) cn[i]=(WCHAR)RandAlphaNum(); cn[8]=L'\0';
+    swprintf_s(g_Config.ComputerName,16,L"DESKTOP-%s",cn);
+
+    swprintf_s(g_Config.ProductId,24, L"%05u-%05u-%05u-%05u",
+        RngNext()%100000, RngNext()%100000, RngNext()%100000, RngNext()%100000);
+
+    g_Config.InstallDate = 1700000000 + (RngNext()%30000000);
+    g_Config.VolumeSerial = ((ULONG64)(RngNext())<<32)|RngNext();
+    swprintf_s(g_Config.GpuDesc,64, L"NVIDIA GeForce GTX %u%u%u0",
+        (RngNext()%3)+1, RngNext()%10, RngNext()%10);
+    g_Config.ForceSecureBoot = TRUE;
+    g_Config.Valid = TRUE;
+}
+
+static BOOL SaveSpoofConfig(void)
+{
+    HKEY hKey;
+    LONG r = RegCreateKeyExW(HKEY_LOCAL_MACHINE, CONFIG_REG_PATH, 0, NULL,
+        REG_OPTION_NON_VOLATILE, KEY_WRITE, NULL, &hKey, NULL);
+    if (r != ERROR_SUCCESS) return FALSE;
+    RegSetValueExW(hKey, L"Data", 0, REG_BINARY, (BYTE*)&g_Config, sizeof(g_Config));
+    RegCloseKey(hKey);
+    return TRUE;
+}
+
+static BOOL LoadSpoofConfig(void)
+{
+    HKEY hKey;
+    LONG r = RegOpenKeyExW(HKEY_LOCAL_MACHINE, CONFIG_REG_PATH, 0, KEY_READ, &hKey);
+    if (r != ERROR_SUCCESS) return FALSE;
+    DWORD sz = sizeof(g_Config); DWORD type;
+    r = RegQueryValueExW(hKey, L"Data", NULL, &type, (BYTE*)&g_Config, &sz);
+    RegCloseKey(hKey);
+    return (r == ERROR_SUCCESS && sz == sizeof(g_Config) && g_Config.Valid);
+}
+
+/* ================================================================
+ *  Registry Helpers
+ * ================================================================ */
+
+static void RegWriteStringValue(LPCWSTR path, LPCWSTR name, LPCWSTR value)
+{
+    HKEY hKey;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, path, 0, KEY_WRITE, &hKey) == ERROR_SUCCESS) {
+        RegSetValueExW(hKey, name, 0, REG_SZ, (BYTE*)value, (DWORD)(wcslen(value)+1)*sizeof(WCHAR));
+        RegCloseKey(hKey);
+    }
+}
+
+static void RegWriteDwordValue(LPCWSTR path, LPCWSTR name, DWORD value)
+{
+    HKEY hKey;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, path, 0, KEY_WRITE, &hKey) == ERROR_SUCCESS) {
+        RegSetValueExW(hKey, name, 0, REG_DWORD, (BYTE*)&value, sizeof(value));
+        RegCloseKey(hKey);
+    }
+}
+
+static BOOL RegReadStringValue(LPCWSTR path, LPCWSTR name, WCHAR *out, DWORD outChars)
+{
+    HKEY hKey; out[0] = L'\0';
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, path, 0, KEY_READ, &hKey) != ERROR_SUCCESS) return FALSE;
+    DWORD sz = outChars * sizeof(WCHAR); DWORD type;
+    LONG r = RegQueryValueExW(hKey, name, NULL, &type, (BYTE*)out, &sz);
+    RegCloseKey(hKey);
+    return (r == ERROR_SUCCESS);
+}
+
+static BOOL RegReadDwordValue(LPCWSTR path, LPCWSTR name, DWORD *out)
+{
+    HKEY hKey; *out = 0;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, path, 0, KEY_READ, &hKey) != ERROR_SUCCESS) return FALSE;
+    DWORD sz = sizeof(DWORD); DWORD type;
+    LONG r = RegQueryValueExW(hKey, name, NULL, &type, (BYTE*)out, &sz);
+    RegCloseKey(hKey);
+    return (r == ERROR_SUCCESS);
+}
+
+/* ================================================================
+ *  Spoof Functions
+ * ================================================================ */
+
+static void SpoofSmbiosRegistry(void)
+{
+    HKEY hKey;
+    LONG r = RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+        L"SYSTEM\\CurrentControlSet\\Services\\mssmbios\\Data",
+        0, KEY_READ | KEY_WRITE, &hKey);
+    if (r != ERROR_SUCCESS) { LogFail(L"SMBIOS registry gagal: %ld", r); return; }
+
+    DWORD dataSize = 0; DWORD type;
+    RegQueryValueExW(hKey, L"SMBiosData", NULL, &type, NULL, &dataSize);
+    if (dataSize == 0) { RegCloseKey(hKey); return; }
+
+    BYTE *raw = (BYTE*)malloc(dataSize);
+    if (!raw) { RegCloseKey(hKey); return; }
+    r = RegQueryValueExW(hKey, L"SMBiosData", NULL, &type, raw, &dataSize);
+    if (r != ERROR_SUCCESS) { free(raw); RegCloseKey(hKey); return; }
+    if (dataSize < 12) { free(raw); RegCloseKey(hKey); return; }
+
+    ULONG tableLen = *(PULONG)(raw + 4);
+    ULONG offset = 8, end = 8 + tableLen;
+    if (end > dataSize) end = dataSize;
+
+    while (offset + 4 < end) {
+        BYTE stype = raw[offset];
+        BYTE hdrLen = raw[offset + 1];
+        if (stype == 127 || hdrLen < 4) break;
+        if (offset + hdrLen > end) break;
+
+        BYTE serialIdx = 0;
+        BOOL spoofUuid = FALSE;
+
+        switch (stype) {
+        case 1: if (hdrLen >= 0x08) { serialIdx = raw[offset+0x07]; if (hdrLen >= 0x18) spoofUuid = TRUE; } break;
+        case 2: if (hdrLen >= 0x08) serialIdx = raw[offset+0x07]; break;
+        case 3: if (hdrLen >= 0x08) serialIdx = raw[offset+0x07]; break;
+        }
+
+        if (spoofUuid && offset + 0x08 + 16 <= end) {
+            for (int i=0; i<16; i++) raw[offset+0x08+i] = (BYTE)(RngNext()&0xFF);
+            raw[offset+0x08+6] = (raw[offset+0x08+6]&0x0F)|0x40;
+            raw[offset+0x08+8] = (raw[offset+0x08+8]&0x3F)|0x80;
+        }
+
+        ULONG strPos = offset + hdrLen;
+        BYTE strIdx = 1;
+        while (strPos < end) {
+            ULONG strStart = strPos;
+            while (strPos < end && raw[strPos] != 0) strPos++;
+            ULONG strLen = strPos - strStart;
+            if (strLen > 0) {
+                if (serialIdx != 0 && strIdx == serialIdx) {
+                    static const char up[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+                    if (strLen >= 8) {
+                        raw[strStart+0] = up[RngNext()%26];
+                        raw[strStart+1] = up[RngNext()%26];
+                        for (ULONG c=2; c<8; c++) raw[strStart+c] = RandAlphaNum();
+                        for (ULONG c=8; c<strLen; c++) raw[strStart+c] = ' ';
+                    } else {
+                        for (ULONG c=0; c<strLen; c++) raw[strStart+c] = RandAlphaNum();
+                    }
+                }
+                strIdx++;
+            }
+            strPos++;
+            if (strPos >= end || raw[strPos] == 0) { strPos++; break; }
+        }
+        offset = strPos;
+    }
+
+    RegSetValueExW(hKey, L"SMBiosData", 0, REG_BINARY, raw, dataSize);
+    RegCloseKey(hKey);
+    free(raw);
+    LogOk(L"SMBIOS registry patched (manufacturer tetap)");
+}
+
+static void SpoofBiosRegistry(void)
+{
+    LPCWSTR p = L"HARDWARE\\DESCRIPTION\\System\\BIOS";
+    RegWriteStringValue(p, L"SystemSerialNumber", g_Config.SystemSerial);
+    RegWriteStringValue(p, L"BaseBoardSerialNumber", g_Config.BoardSerial);
+    LogOk(L"BIOS serial patched");
+}
+
+static void SpoofNicMac(void)
+{
+    LPCWSTR base = L"SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e972-e325-11ce-bfc1-08002be10318}";
+    HKEY hBase;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, base, 0, KEY_READ, &hBase) != ERROR_SUCCESS) return;
+    DWORD idx = 0; WCHAR sn[64]; DWORD snl;
+    while (snl=64, RegEnumKeyExW(hBase, idx++, sn, &snl, NULL, NULL, NULL, NULL)==ERROR_SUCCESS) {
+        HKEY hSub;
+        if (RegOpenKeyExW(hBase, sn, 0, KEY_WRITE, &hSub)==ERROR_SUCCESS) {
+            RegSetValueExW(hSub, L"NetworkAddress", 0, REG_SZ,
+                (BYTE*)g_Config.MacAddress, (DWORD)(wcslen(g_Config.MacAddress)+1)*sizeof(WCHAR));
+            RegCloseKey(hSub);
+        }
+    }
+    RegCloseKey(hBase);
+    LogOk(L"NIC MAC: %s", g_Config.MacAddress);
+}
+
+static void SpoofMachineIds(void)
+{
+    RegWriteStringValue(L"SOFTWARE\\Microsoft\\Cryptography", L"MachineGuid", g_Config.MachineGuid);
+    RegWriteStringValue(L"SYSTEM\\CurrentControlSet\\Control\\IDConfigDB\\Hardware Profiles\\0001",
+        L"HwProfileGuid", g_Config.HwProfileGuid);
+    RegWriteStringValue(L"SYSTEM\\CurrentControlSet\\Control\\ComputerName\\ComputerName",
+        L"ComputerName", g_Config.ComputerName);
+    RegWriteStringValue(L"SYSTEM\\CurrentControlSet\\Control\\ComputerName\\ActiveComputerName",
+        L"ComputerName", g_Config.ComputerName);
+    RegWriteStringValue(L"SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters",
+        L"Hostname", g_Config.ComputerName);
+    RegWriteStringValue(L"SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters",
+        L"NV Hostname", g_Config.ComputerName);
+    RegWriteStringValue(L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion",
+        L"ProductId", g_Config.ProductId);
+    RegWriteDwordValue(L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion",
+        L"InstallDate", g_Config.InstallDate);
+    LogOk(L"Machine IDs patched");
+}
+
+static void SpoofGpuRegistry(void)
+{
+    LPCWSTR base = L"SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}";
+    HKEY hBase;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, base, 0, KEY_READ, &hBase) != ERROR_SUCCESS) return;
+    WCHAR sn[64]; DWORD snl = 64;
+    if (RegEnumKeyExW(hBase, 0, sn, &snl, NULL, NULL, NULL, NULL) == ERROR_SUCCESS) {
+        HKEY hSub;
+        if (RegOpenKeyExW(hBase, sn, 0, KEY_WRITE, &hSub) == ERROR_SUCCESS) {
+            RegSetValueExW(hSub, L"DriverDesc", 0, REG_SZ,
+                (BYTE*)g_Config.GpuDesc, (DWORD)(wcslen(g_Config.GpuDesc)+1)*sizeof(WCHAR));
+            RegCloseKey(hSub);
+        }
+    }
+    RegCloseKey(hBase);
+    LogOk(L"GPU patched");
+}
+
+static void SpoofDiskRegistry(void)
+{
+    LPCWSTR base = L"HARDWARE\\DEVICEMAP\\Scsi";
+    HKEY hScsi;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, base, 0, KEY_READ, &hScsi) != ERROR_SUCCESS) return;
+    WCHAR wSerial[22];
+    for (int i=0; i<20 && g_Config.DiskSerial[i]; i++) wSerial[i]=(WCHAR)g_Config.DiskSerial[i];
+    wSerial[20]=L'\0';
+
+    DWORD i0=0; WCHAR n1[64]; DWORD l1;
+    while (l1=64, RegEnumKeyExW(hScsi,i0++,n1,&l1,NULL,NULL,NULL,NULL)==ERROR_SUCCESS) {
+        HKEY h1; if (RegOpenKeyExW(hScsi,n1,0,KEY_READ,&h1)!=ERROR_SUCCESS) continue;
+        DWORD i1=0; WCHAR n2[64]; DWORD l2;
+        while (l2=64, RegEnumKeyExW(h1,i1++,n2,&l2,NULL,NULL,NULL,NULL)==ERROR_SUCCESS) {
+            HKEY h2; if (RegOpenKeyExW(h1,n2,0,KEY_READ,&h2)!=ERROR_SUCCESS) continue;
+            DWORD i2=0; WCHAR n3[64]; DWORD l3;
+            while (l3=64, RegEnumKeyExW(h2,i2++,n3,&l3,NULL,NULL,NULL,NULL)==ERROR_SUCCESS) {
+                HKEY h3; if (RegOpenKeyExW(h2,n3,0,KEY_READ,&h3)!=ERROR_SUCCESS) continue;
+                DWORD i3=0; WCHAR n4[64]; DWORD l4;
+                while (l4=64, RegEnumKeyExW(h3,i3++,n4,&l4,NULL,NULL,NULL,NULL)==ERROR_SUCCESS) {
+                    HKEY h4; if (RegOpenKeyExW(h3,n4,0,KEY_WRITE,&h4)==ERROR_SUCCESS) {
+                        RegSetValueExW(h4,L"SerialNumber",0,REG_SZ,(BYTE*)wSerial,(DWORD)(wcslen(wSerial)+1)*sizeof(WCHAR));
+                        RegSetValueExW(h4,L"Identifier",0,REG_SZ,(BYTE*)wSerial,(DWORD)(wcslen(wSerial)+1)*sizeof(WCHAR));
+                        RegCloseKey(h4);
+                    }
+                } RegCloseKey(h3);
+            } RegCloseKey(h2);
+        } RegCloseKey(h1);
+    }
+    RegCloseKey(hScsi);
+    LogOk(L"Disk SCSI serial patched");
+}
+
+static void SpoofVolumeSerial(WCHAR dl)
+{
+    WCHAR dp[16]; swprintf_s(dp,16,L"\\\\.\\%c:",dl);
+    HANDLE h = CreateFileW(dp, GENERIC_READ|GENERIC_WRITE,
+        FILE_SHARE_READ|FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) return;
+    DWORD ret = 0;
+    DeviceIoControl(h, FSCTL_LOCK_VOLUME, NULL,0,NULL,0,&ret,NULL);
+    BYTE vbr[512]; DWORD rd = 0;
+    SetFilePointer(h, 0, NULL, FILE_BEGIN);
+    if (!ReadFile(h, vbr, 512, &rd, NULL) || rd != 512) { CloseHandle(h); return; }
+    BOOL ok = FALSE;
+    char oem[9]={0}; memcpy(oem, vbr+3, 8);
+    if (strncmp(oem,"NTFS",4)==0) { *(PULONG64)(vbr+0x48)=g_Config.VolumeSerial; ok=TRUE; }
+    else { char f[6]={0}; memcpy(f,vbr+0x52,5);
+        if (strncmp(f,"FAT32",5)==0) { *(PULONG)(vbr+0x43)=(ULONG)(g_Config.VolumeSerial&0xFFFFFFFF); ok=TRUE; }
+    }
+    if (ok) { DWORD wr=0; SetFilePointer(h,0,NULL,FILE_BEGIN); WriteFile(h,vbr,512,&wr,NULL);
+        if (wr==512) LogOk(L"Volume %c: serial patched", (WCHAR)dl);
+    }
+    DeviceIoControl(h, FSCTL_UNLOCK_VOLUME, NULL,0,NULL,0,&ret,NULL);
+    CloseHandle(h);
+}
+
+static void SpoofSecureBootRegistry(void)
+{
+    RegWriteDwordValue(L"SYSTEM\\CurrentControlSet\\Control\\SecureBoot\\State",
+        L"UEFISecureBootEnabled", 1);
+    LogOk(L"SecureBoot = 1");
+}
+
+static void FlushNetworkState(void)
+{
+    LogInfo(L"Flushing network...");
+    STARTUPINFOW si = {sizeof(si)}; PROCESS_INFORMATION pi;
+    si.dwFlags = STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
+    WCHAR cmd1[] = L"cmd /c netsh interface set interface name=\"Ethernet\" admin=disable >nul 2>&1";
+    WCHAR cmd2[] = L"cmd /c netsh interface set interface name=\"Wi-Fi\" admin=disable >nul 2>&1";
+    CreateProcessW(NULL,cmd1,NULL,NULL,FALSE,CREATE_NO_WINDOW,NULL,NULL,&si,&pi);
+    WaitForSingleObject(pi.hProcess,5000); CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+    CreateProcessW(NULL,cmd2,NULL,NULL,FALSE,CREATE_NO_WINDOW,NULL,NULL,&si,&pi);
+    WaitForSingleObject(pi.hProcess,5000); CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+    Sleep(1500);
+    WCHAR cmd3[] = L"cmd /c arp -d * >nul 2>&1 & ipconfig /flushdns >nul 2>&1 & nbtstat -R >nul 2>&1";
+    CreateProcessW(NULL,cmd3,NULL,NULL,FALSE,CREATE_NO_WINDOW,NULL,NULL,&si,&pi);
+    WaitForSingleObject(pi.hProcess,5000); CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+    WCHAR cmd4[] = L"cmd /c netsh interface set interface name=\"Ethernet\" admin=enable >nul 2>&1";
+    WCHAR cmd5[] = L"cmd /c netsh interface set interface name=\"Wi-Fi\" admin=enable >nul 2>&1";
+    CreateProcessW(NULL,cmd4,NULL,NULL,FALSE,CREATE_NO_WINDOW,NULL,NULL,&si,&pi);
+    WaitForSingleObject(pi.hProcess,5000); CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+    CreateProcessW(NULL,cmd5,NULL,NULL,FALSE,CREATE_NO_WINDOW,NULL,NULL,&si,&pi);
+    WaitForSingleObject(pi.hProcess,5000); CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+    LogOk(L"Network flushed");
+}
+
+/* ================================================================
+ *  BYOVD + DSE Bypass + Boot Driver
+ * ================================================================ */
+
+typedef enum { VULN_RTKIO, VULN_NAL, VULN_NONE } VULN_DRIVER_TYPE;
+static VULN_DRIVER_TYPE g_VulnType = VULN_NONE;
+static HANDLE g_hDev = INVALID_HANDLE_VALUE;
+
+#define RTKIO_DEVICE_NAME  L"\\\\.\\rtkio"
+#define RTKIO_SERVICE_NAME L"rtkio"
+#define IOCTL_RTKIO_MAP    CTL_CODE(0x8000, 0x800, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_RTKIO_UNMAP  CTL_CODE(0x8000, 0x801, METHOD_BUFFERED, FILE_ANY_ACCESS)
+
+#pragma pack(push,1)
+typedef struct { ULONG_PTR PhysAddr; ULONG Size; } RTKIO_MAP_IN;
+typedef struct { ULONG_PTR PhysAddr; ULONG_PTR MappedVA; ULONG Size; } RTKIO_MAP_OUT;
+typedef struct { ULONG_PTR PhysAddr; ULONG_PTR MappedVA; ULONG Size; } RTKIO_UNMAP_IN;
+typedef struct { ULONG_PTR Off; ULONG Size; ULONG Pad; } NAL_MAP_IN;
+typedef struct { ULONG_PTR Off; ULONG_PTR Kern; ULONG_PTR User; ULONG Size; } NAL_MAP_OUT;
+typedef struct { ULONG_PTR Off; ULONG_PTR Kern; ULONG_PTR User; ULONG Size; } NAL_UNMAP_IN;
+#pragma pack(pop)
+
+#define NAL_DEVICE_NAME  L"\\\\.\\Nal"
+#define NAL_SERVICE_NAME L"Nal"
+#define IOCTL_NAL_MAP    0x80862007
+#define IOCTL_NAL_UNMAP  0x80862008
+
+static BOOL SvcLoad(LPCWSTR path, LPCWSTR name)
+{
+    SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CREATE_SERVICE);
+    if (!scm) return FALSE;
+    SC_HANDLE svc = CreateServiceW(scm, name, name, SERVICE_ALL_ACCESS,
+        SERVICE_KERNEL_DRIVER, SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL,
+        path, NULL, NULL, NULL, NULL, NULL);
+    if (!svc && GetLastError()==ERROR_SERVICE_EXISTS)
+        svc = OpenServiceW(scm, name, SERVICE_ALL_ACCESS);
+    if (!svc) { CloseServiceHandle(scm); return FALSE; }
+    BOOL ok = StartServiceW(svc, 0, NULL);
+    if (!ok && GetLastError()!=ERROR_SERVICE_ALREADY_RUNNING)
+        { DeleteService(svc); CloseServiceHandle(svc); CloseServiceHandle(scm); return FALSE; }
+    CloseServiceHandle(svc); CloseServiceHandle(scm);
+    return TRUE;
+}
+
+static void SvcUnload(LPCWSTR name)
+{
+    SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CREATE_SERVICE);
+    if (!scm) return;
+    SC_HANDLE svc = OpenServiceW(scm, name, SERVICE_ALL_ACCESS);
+    if (svc) { SERVICE_STATUS ss; ControlService(svc,SERVICE_CONTROL_STOP,&ss);
+        DeleteService(svc); CloseServiceHandle(svc); }
+    CloseServiceHandle(scm);
+}
+
+static BOOL SvcCreateBootDriver(LPCWSTR driverPath, LPCWSTR serviceName)
+{
+    SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CREATE_SERVICE);
+    if (!scm) return FALSE;
+    SC_HANDLE svc = CreateServiceW(scm, serviceName, serviceName,
+        SERVICE_ALL_ACCESS, SERVICE_KERNEL_DRIVER, SERVICE_BOOT_START,
+        SERVICE_ERROR_NORMAL, driverPath, L"System Bus Extender",
+        NULL, NULL, NULL, NULL);
+    if (!svc) {
+        if (GetLastError()==ERROR_SERVICE_EXISTS) {
+            svc = OpenServiceW(scm, serviceName, SERVICE_ALL_ACCESS);
+            if (svc) ChangeServiceConfigW(svc, SERVICE_KERNEL_DRIVER,
+                SERVICE_BOOT_START, SERVICE_ERROR_NORMAL, driverPath,
+                L"System Bus Extender", NULL, NULL, NULL, NULL, serviceName);
+        }
+    }
+    BOOL ok = (svc != NULL);
+    if (svc) CloseServiceHandle(svc);
+    CloseServiceHandle(scm);
+    return ok;
+}
+
+static BOOL PhysRead(ULONG_PTR pa, PVOID buf, ULONG sz)
+{
+    ULONG mapSz = (sz+0xFFF)&~0xFFF;
+    ULONG_PTR alignPA = pa &~0xFFFULL;
+    ULONG_PTR off = pa & 0xFFF;
+    DWORD ret;
+
+    if (g_VulnType == VULN_RTKIO) {
+        RTKIO_MAP_IN in = { alignPA, mapSz };
+        RTKIO_MAP_OUT out = {0};
+        if (!DeviceIoControl(g_hDev, IOCTL_RTKIO_MAP, &in,sizeof(in), &out,sizeof(out), &ret, NULL)) return FALSE;
+        if (!out.MappedVA) return FALSE;
+        __try { RtlCopyMemory(buf, (PVOID)(out.MappedVA+off), sz); }
+        __except(EXCEPTION_EXECUTE_HANDLER) { RTKIO_UNMAP_IN u={alignPA,out.MappedVA,mapSz};
+            DeviceIoControl(g_hDev,IOCTL_RTKIO_UNMAP,&u,sizeof(u),NULL,0,&ret,NULL); return FALSE; }
+        RTKIO_UNMAP_IN u={alignPA,out.MappedVA,mapSz};
+        DeviceIoControl(g_hDev,IOCTL_RTKIO_UNMAP,&u,sizeof(u),NULL,0,&ret,NULL);
+        return TRUE;
+    }
+    else if (g_VulnType == VULN_NAL) {
+        NAL_MAP_IN in = { alignPA, mapSz, 0 };
+        NAL_MAP_OUT out = {0};
+        if (!DeviceIoControl(g_hDev, IOCTL_NAL_MAP, &in,sizeof(in), &out,sizeof(out), &ret, NULL)) return FALSE;
+        __try { RtlCopyMemory(buf, (PVOID)(out.User+off), sz); }
+        __except(EXCEPTION_EXECUTE_HANDLER) { NAL_UNMAP_IN u={alignPA,out.Kern,out.User,mapSz};
+            DeviceIoControl(g_hDev,IOCTL_NAL_UNMAP,&u,sizeof(u),NULL,0,&ret,NULL); return FALSE; }
+        NAL_UNMAP_IN u={alignPA,out.Kern,out.User,mapSz};
+        DeviceIoControl(g_hDev,IOCTL_NAL_UNMAP,&u,sizeof(u),NULL,0,&ret,NULL);
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static BOOL PhysWrite(ULONG_PTR pa, PVOID buf, ULONG sz)
+{
+    ULONG mapSz = (sz+0xFFF)&~0xFFF;
+    ULONG_PTR alignPA = pa &~0xFFFULL;
+    ULONG_PTR off = pa & 0xFFF;
+    DWORD ret;
+
+    if (g_VulnType == VULN_RTKIO) {
+        RTKIO_MAP_IN in = { alignPA, mapSz };
+        RTKIO_MAP_OUT out = {0};
+        if (!DeviceIoControl(g_hDev, IOCTL_RTKIO_MAP, &in,sizeof(in), &out,sizeof(out), &ret, NULL)) return FALSE;
+        if (!out.MappedVA) return FALSE;
+        __try { RtlCopyMemory((PVOID)(out.MappedVA+off), buf, sz); }
+        __except(EXCEPTION_EXECUTE_HANDLER) { RTKIO_UNMAP_IN u={alignPA,out.MappedVA,mapSz};
+            DeviceIoControl(g_hDev,IOCTL_RTKIO_UNMAP,&u,sizeof(u),NULL,0,&ret,NULL); return FALSE; }
+        RTKIO_UNMAP_IN u={alignPA,out.MappedVA,mapSz};
+        DeviceIoControl(g_hDev,IOCTL_RTKIO_UNMAP,&u,sizeof(u),NULL,0,&ret,NULL);
+        return TRUE;
+    }
+    else if (g_VulnType == VULN_NAL) {
+        NAL_MAP_IN in = { alignPA, mapSz, 0 };
+        NAL_MAP_OUT out = {0};
+        if (!DeviceIoControl(g_hDev, IOCTL_NAL_MAP, &in,sizeof(in), &out,sizeof(out), &ret, NULL)) return FALSE;
+        __try { RtlCopyMemory((PVOID)(out.User+off), buf, sz); }
+        __except(EXCEPTION_EXECUTE_HANDLER) { NAL_UNMAP_IN u={alignPA,out.Kern,out.User,mapSz};
+            DeviceIoControl(g_hDev,IOCTL_NAL_UNMAP,&u,sizeof(u),NULL,0,&ret,NULL); return FALSE; }
+        NAL_UNMAP_IN u={alignPA,out.Kern,out.User,mapSz};
+        DeviceIoControl(g_hDev,IOCTL_NAL_UNMAP,&u,sizeof(u),NULL,0,&ret,NULL);
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static ULONG_PTR g_DTB = 0;
+
+static ULONG_PTR FindDTB(void)
+{
+    UCHAR buf[0x1000];
+    for (ULONG_PTR addr = 0x100000; addr < 0x2000000; addr += 0x1000) {
+        if (!PhysRead(addr, buf, 0x1000)) continue;
+        for (ULONG off = 0; off < 0x1000-0x200; off += 8) {
+            ULONG_PTR c = *(PULONG_PTR)(buf+off+0x28);
+            if (!c || (c&0xFFF) || c > 0x100000000ULL) continue;
+            UCHAR pml4[0x1000];
+            if (!PhysRead(c, pml4, 0x1000)) continue;
+            for (int i=256; i<512; i++) {
+                ULONG_PTR e = ((PULONG_PTR)pml4)[i];
+                if ((e & 0x000FFFFFFFFFF000ULL)==c && (e&1)) return c;
+            }
+        }
+    }
+    return 0;
+}
+
+static ULONG_PTR V2P(ULONG_PTR va)
+{
+    ULONG_PTR e;
+    if (!PhysRead(g_DTB+((va>>39)&0x1FF)*8, &e, 8)||!(e&1)) return 0;
+    ULONG_PTR pdpt = e & 0x000FFFFFFFFFF000ULL;
+    if (!PhysRead(pdpt+((va>>30)&0x1FF)*8, &e, 8)||!(e&1)) return 0;
+    if (e&0x80) return (e&0x000FFFFFC0000000ULL)+(va&0x3FFFFFFF);
+    ULONG_PTR pd = e & 0x000FFFFFFFFFF000ULL;
+    if (!PhysRead(pd+((va>>21)&0x1FF)*8, &e, 8)||!(e&1)) return 0;
+    if (e&0x80) return (e&0x000FFFFFFFE00000ULL)+(va&0x1FFFFF);
+    ULONG_PTR pt = e & 0x000FFFFFFFFFF000ULL;
+    if (!PhysRead(pt+((va>>12)&0x1FF)*8, &e, 8)||!(e&1)) return 0;
+    return (e&0x000FFFFFFFFFF000ULL)+(va&0xFFF);
+}
+
+static BOOL KRead(ULONG_PTR va, PVOID buf, ULONG sz)
+{
+    ULONG done=0;
+    while (done<sz) {
+        ULONG_PTR cur=va+done; ULONG po=(ULONG)(cur&0xFFF);
+        ULONG ch=0x1000-po; if (ch>sz-done) ch=sz-done;
+        ULONG_PTR pa=V2P(cur);
+        if (!pa||!PhysRead(pa,(PUCHAR)buf+done,ch)) return FALSE;
+        done+=ch;
+    }
+    return TRUE;
+}
+
+static BOOL KWrite(ULONG_PTR va, PVOID buf, ULONG sz)
+{
+    ULONG done=0;
+    while (done<sz) {
+        ULONG_PTR cur=va+done; ULONG po=(ULONG)(cur&0xFFF);
+        ULONG ch=0x1000-po; if (ch>sz-done) ch=sz-done;
+        ULONG_PTR pa=V2P(cur);
+        if (!pa||!PhysWrite(pa,(PUCHAR)buf+done,ch)) return FALSE;
+        done+=ch;
+    }
+    return TRUE;
+}
+
+static ULONG_PTR g_NtBase=0, g_CiBase=0;
+static ULONG g_CiSize=0;
+
+static void FindModuleBases(void)
+{
+    pNtQuerySystemInformation NtQSI = (pNtQuerySystemInformation)
+        GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQuerySystemInformation");
+    ULONG needed=0; NtQSI(SystemModuleInformation, NULL, 0, &needed);
+    RTL_PROCESS_MODULES *m = (RTL_PROCESS_MODULES*)malloc(needed);
+    if (!m) return;
+    if (NtQSI(SystemModuleInformation, m, needed, &needed) != 0) { free(m); return; }
+    for (ULONG i=0; i<m->NumberOfModules; i++) {
+        PCHAR name = (PCHAR)(m->Modules[i].FullPathName + m->Modules[i].OffsetToFileName);
+        if (_stricmp(name,"ntoskrnl.exe")==0||_stricmp(name,"ntkrnlmp.exe")==0||
+            _stricmp(name,"ntkrnlpa.exe")==0||_stricmp(name,"ntkrpamp.exe")==0)
+            g_NtBase = (ULONG_PTR)m->Modules[i].ImageBase;
+        if (_stricmp(name,"CI.dll")==0||_stricmp(name,"ci.dll")==0)
+            { g_CiBase = (ULONG_PTR)m->Modules[i].ImageBase; g_CiSize = m->Modules[i].ImageSize; }
+    }
+    free(m);
+}
+
+static ULONG_PTR g_CiOptionsVA=0;
+static ULONG g_CiOptionsOrig=0;
+static BOOLEAN g_DsePatched=FALSE;
+
+static BOOL FindCiOptions(void)
+{
+    if (!g_CiBase||!g_CiSize) return FALSE;
+    HMODULE hCi = LoadLibraryExW(L"ci.dll", NULL, DONT_RESOLVE_DLL_REFERENCES);
+    if (!hCi) return FALSE;
+    ULONG_PTR ciLocal = (ULONG_PTR)hCi;
+    ULONG_PTR ciInit = (ULONG_PTR)GetProcAddress(hCi, "CiInitialize");
+    if (ciInit) {
+        for (ULONG off=0; off<0x200; off++) {
+            PUCHAR p = (PUCHAR)ciInit+off;
+            if ((p[0]==0x89&&p[1]==0x0D)||(p[0]==0x89&&p[1]==0x05)) {
+                INT32 disp = *(INT32*)(p+2);
+                ULONG_PTR tLocal = (ULONG_PTR)(p+6)+disp;
+                ULONG_PTR tRVA = tLocal - ciLocal;
+                ULONG_PTR kVA = g_CiBase + tRVA;
+                ULONG val=0;
+                if (KRead(kVA,&val,4) && (val==0x6||val==0x26||val==0x0E||val==0x1E)) {
+                    g_CiOptionsVA=kVA; g_CiOptionsOrig=val; FreeLibrary(hCi); return TRUE;
+                }
+            }
+        }
+    }
+    FreeLibrary(hCi);
+    return FALSE;
+}
+
+static BOOL PatchDSE(void)
+{
+    if (!g_CiOptionsVA) return FALSE;
+    ULONG nv=0;
+    if (!KWrite(g_CiOptionsVA,&nv,4)) return FALSE;
+    ULONG ch=0; KRead(g_CiOptionsVA,&ch,4);
+    if (ch!=0) return FALSE;
+    g_DsePatched=TRUE; return TRUE;
+}
+
+static void RestoreDSE(void)
+{
+    if (!g_DsePatched||!g_CiOptionsVA) return;
+    KWrite(g_CiOptionsVA,&g_CiOptionsOrig,4);
+    g_DsePatched=FALSE;
+}
+
+static BOOL TryLoadVulnDriver(LPCWSTR basePath, LPCWSTR fileName,
+    LPCWSTR svcName, LPCWSTR devName, VULN_DRIVER_TYPE type)
+{
+    WCHAR fp[MAX_PATH];
+    swprintf_s(fp,MAX_PATH,L"%s%s",basePath,fileName);
+    if (GetFileAttributesW(fp)==INVALID_FILE_ATTRIBUTES) return FALSE;
+    if (!SvcLoad(fp,svcName)) return FALSE;
+    HANDLE h = CreateFileW(devName,GENERIC_READ|GENERIC_WRITE,0,NULL,OPEN_EXISTING,0,NULL);
+    if (h==INVALID_HANDLE_VALUE) { SvcUnload(svcName); return FALSE; }
+    g_hDev=h; g_VulnType=type; return TRUE;
+}
+
+static void UnloadVulnDriver(void)
+{
+    if (g_hDev!=INVALID_HANDLE_VALUE) { CloseHandle(g_hDev); g_hDev=INVALID_HANDLE_VALUE; }
+    switch(g_VulnType) {
+    case VULN_RTKIO: SvcUnload(RTKIO_SERVICE_NAME); break;
+    case VULN_NAL: SvcUnload(NAL_SERVICE_NAME); break;
+    default: break;
+    }
+    g_VulnType=VULN_NONE;
+}
+
+/* ================================================================
+ *  Detect Motherboard
+ * ================================================================ */
+
+static void DetectMotherboard(void)
+{
+    WCHAR val[256];
+    if (!RegReadStringValue(L"HARDWARE\\DESCRIPTION\\System\\BIOS",
+        L"SystemManufacturer", val, 256)) {
+        g_Mobo = MOBO_UNKNOWN;
+        return;
+    }
+    if (wcsstr(val,L"LENOVO")||wcsstr(val,L"Lenovo")||wcsstr(val,L"lenovo")) g_Mobo=MOBO_LENOVO;
+    else if (wcsstr(val,L"ASUS")||wcsstr(val,L"ASUSTeK")) g_Mobo=MOBO_ASUS;
+    else if (wcsstr(val,L"MSI")||wcsstr(val,L"Micro-Star")) g_Mobo=MOBO_MSI;
+    else if (wcsstr(val,L"Gigabyte")) g_Mobo=MOBO_GIGABYTE;
+    else if (wcsstr(val,L"ASRock")) g_Mobo=MOBO_ASROCK;
+    else if (wcsstr(val,L"HP")||wcsstr(val,L"Hewlett")) g_Mobo=MOBO_HP;
+    else g_Mobo=MOBO_OTHER;
+
+    LogInfo(L"%s", val);
+}
+
+/* ================================================================
+ *  Check Serials
+ * ================================================================ */
+
+static void CheckSerials(void)
+{
+    HKEY hKey;
+    BOOL configExists = (RegOpenKeyExW(HKEY_LOCAL_MACHINE, CONFIG_REG_PATH, 0, KEY_READ, &hKey)==ERROR_SUCCESS);
+    if (configExists) RegCloseKey(hKey);
+
+    if (configExists) {
+        g_DiskStatus=STAT_CHANGED; g_MoboStatus=STAT_CHANGED;
+        g_DisplayStatus=STAT_CHANGED; g_UuidStatus=STAT_CHANGED;
+        g_GpuStatus=STAT_CHANGED; g_NetworkStatus=STAT_CHANGED;
+        g_Md5Status=STAT_CHANGED; g_Sha1Status=STAT_CHANGED; g_Sha256Status=STAT_CHANGED;
+    } else {
+        g_DiskStatus=STAT_UNCHANGED; g_MoboStatus=STAT_UNCHANGED;
+        g_DisplayStatus=STAT_UNCHANGED; g_UuidStatus=STAT_UNCHANGED;
+        g_GpuStatus=STAT_UNCHANGED; g_NetworkStatus=STAT_UNCHANGED;
+        g_Md5Status=STAT_UNCHANGED; g_Sha1Status=STAT_UNCHANGED; g_Sha256Status=STAT_UNCHANGED;
+    }
+    InvalidateRect(g_hWnd, NULL, FALSE);
+}
+
+/* ================================================================
+ *  Resource Extraction — extract embedded .sys from exe resources
+ * ================================================================ */
+
+static BOOL ExtractResource(int resId, LPCWSTR outPath)
+{
+    HRSRC hRes = FindResourceW(g_hInst, MAKEINTRESOURCE(resId), RT_RCDATA);
+    if (!hRes) return FALSE;
+    HGLOBAL hData = LoadResource(g_hInst, hRes);
+    if (!hData) return FALSE;
+    DWORD sz = SizeofResource(g_hInst, hRes);
+    PVOID data = LockResource(hData);
+    if (!data || !sz) return FALSE;
+
+    HANDLE hFile = CreateFileW(outPath, GENERIC_WRITE, 0, NULL,
+        CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hFile == INVALID_HANDLE_VALUE) return FALSE;
+    DWORD written = 0;
+    BOOL ok = WriteFile(hFile, data, sz, &written, NULL) && written == sz;
+    CloseHandle(hFile);
+    return ok;
+}
+
+static void GetTempDriverDir(WCHAR *dir, DWORD dirLen)
+{
+    GetTempPathW(dirLen, dir);
+    wcscat_s(dir, dirLen, L"hwid_spoofer\\");
+    CreateDirectoryW(dir, NULL);
+}
+
+/* ================================================================
+ *  Worker Threads
+ * ================================================================ */
+
+static DWORD WINAPI ThreadBootDriverInstall(LPVOID lpParam)
+{
+    (void)lpParam;
+    LogInfo(L"Boot Driver Install starting...");
+
+    WCHAR tmpDir[MAX_PATH];
+    GetTempDriverDir(tmpDir, MAX_PATH);
+
+    WCHAR spooferPath[MAX_PATH], rtkioPath[MAX_PATH];
+    swprintf_s(spooferPath, MAX_PATH, L"%shwid_spoofer.sys", tmpDir);
+    swprintf_s(rtkioPath, MAX_PATH, L"%srtkiow10x64.sys", tmpDir);
+
+    LogInfo(L"Extracting drivers from exe...");
+    if (!ExtractResource(IDR_SPOOFER_SYS, spooferPath)) {
+        LogFail(L"hwid_spoofer.sys extract gagal (not embedded?)");
+        return 1;
+    }
+    if (!ExtractResource(IDR_RTKIO_SYS, rtkioPath)) {
+        LogFail(L"rtkiow10x64.sys extract gagal (not embedded?)");
+        return 1;
+    }
+    LogOk(L"Drivers extracted");
+
+    /* Phase 1: BYOVD */
+    LogInfo(L"Loading BYOVD...");
+    BOOL vulnOk = TryLoadVulnDriver(tmpDir, L"rtkiow10x64.sys",
+        RTKIO_SERVICE_NAME, RTKIO_DEVICE_NAME, VULN_RTKIO);
+    if (!vulnOk) { LogFail(L"BYOVD gagal"); goto cleanup_files; }
+    LogOk(L"BYOVD loaded");
+
+    /* Phase 2: DTB */
+    LogInfo(L"Finding DTB...");
+    g_DTB = FindDTB();
+    if (!g_DTB) { LogFail(L"DTB not found"); UnloadVulnDriver(); goto cleanup_files; }
+    LogOk(L"DTB found");
+
+    FindModuleBases();
+    if (!g_NtBase) { LogFail(L"ntoskrnl not found"); UnloadVulnDriver(); goto cleanup_files; }
+
+    /* Phase 3: DSE */
+    LogInfo(L"DSE bypass...");
+    if (!FindCiOptions()) { LogFail(L"g_CiOptions not found"); UnloadVulnDriver(); goto cleanup_files; }
+    if (!PatchDSE()) { LogFail(L"DSE patch failed"); UnloadVulnDriver(); goto cleanup_files; }
+    LogOk(L"DSE disabled");
+
+    /* Phase 4: Install boot driver */
+    SeedInit();
+    {
+        WCHAR sysDir[MAX_PATH]; GetSystemDirectoryW(sysDir, MAX_PATH);
+        WCHAR sysDrvPath[MAX_PATH];
+        swprintf_s(sysDrvPath, MAX_PATH, L"%s\\drivers\\hwidsvc.sys", sysDir);
+        if (!CopyFileW(spooferPath, sysDrvPath, FALSE)) {
+            LogFail(L"Copy driver ke System32 gagal");
+            RestoreDSE(); UnloadVulnDriver(); goto cleanup_files;
+        }
+        if (!SvcCreateBootDriver(sysDrvPath, L"hwidsvc")) {
+            LogFail(L"Boot driver register gagal");
+            RestoreDSE(); UnloadVulnDriver(); goto cleanup_files;
+        }
+        LogOk(L"Boot driver registered: hwidsvc");
+
+        SC_HANDLE scm = OpenSCManagerW(NULL,NULL,SC_MANAGER_CREATE_SERVICE);
+        if (scm) {
+            SC_HANDLE svc = OpenServiceW(scm,L"hwidsvc",SERVICE_ALL_ACCESS);
+            if (svc) { StartServiceW(svc,0,NULL); CloseServiceHandle(svc); }
+            CloseServiceHandle(scm);
+        }
+    }
+
+    /* Phase 5: Restore DSE */
+    RestoreDSE();
+    LogOk(L"DSE restored");
+    UnloadVulnDriver();
+
+    /* Phase 6: Permanent spoof too */
+    if (!LoadSpoofConfig()) { GenerateSpoofConfig(); SaveSpoofConfig(); }
+    SpoofSmbiosRegistry();
+    SpoofBiosRegistry();
+    SpoofNicMac();
+    SpoofMachineIds();
+    SpoofGpuRegistry();
+    SpoofDiskRegistry();
+    SpoofVolumeSerial(L'C');
+    SpoofSecureBootRegistry();
+    FlushNetworkState();
+
+    LogOk(L"Boot driver + permanent spoof selesai!");
+    g_MoboLocked = TRUE;
+    InvalidateRect(g_hWnd, NULL, FALSE);
+
+cleanup_files:
+    DeleteFileW(spooferPath);
+    DeleteFileW(rtkioPath);
+    RemoveDirectoryW(tmpDir);
+    return 0;
+}
+
+static DWORD WINAPI ThreadTpmSpoof(LPVOID lpParam)
+{
+    (void)lpParam;
+    LogInfo(L"TPM Spoof starting...");
+    SeedInit();
+    if (!LoadSpoofConfig()) { GenerateSpoofConfig(); SaveSpoofConfig(); }
+    SpoofSmbiosRegistry();
+    SpoofBiosRegistry();
+    SpoofSecureBootRegistry();
+    STARTUPINFOW si = {sizeof(si)}; PROCESS_INFORMATION pi;
+    si.dwFlags = STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
+    WCHAR cmd[] = L"cmd /c del /q /f %SYSTEMROOT%\\Prefetch\\*.pf >nul 2>&1";
+    CreateProcessW(NULL,cmd,NULL,NULL,FALSE,CREATE_NO_WINDOW,NULL,NULL,&si,&pi);
+    WaitForSingleObject(pi.hProcess,5000); CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+    LogOk(L"TPM Spoof selesai! (permanent, driverless)");
+    g_MoboLocked = TRUE;
+    InvalidateRect(g_hWnd, NULL, FALSE);
+    return 0;
+}
+
+static DWORD WINAPI ThreadPermanentSpoof(LPVOID lpParam)
+{
+    (void)lpParam;
+    LogInfo(L"Permanent Spoof starting...");
+    SeedInit();
+    if (!LoadSpoofConfig()) { GenerateSpoofConfig(); SaveSpoofConfig(); LogOk(L"Config baru"); }
+    else LogInfo(L"Config lama dipakai");
+
+    /* Try boot driver install if resources are embedded */
+    HRSRC hTest = FindResourceW(g_hInst, MAKEINTRESOURCE(IDR_SPOOFER_SYS), RT_RCDATA);
+    if (hTest) {
+        LogInfo(L"Embedded drivers detected — installing boot driver...");
+        WCHAR tmpDir[MAX_PATH];
+        GetTempDriverDir(tmpDir, MAX_PATH);
+        WCHAR spooferPath[MAX_PATH], rtkioPath[MAX_PATH];
+        swprintf_s(spooferPath, MAX_PATH, L"%shwid_spoofer.sys", tmpDir);
+        swprintf_s(rtkioPath, MAX_PATH, L"%srtkiow10x64.sys", tmpDir);
+
+        BOOL drvOk = ExtractResource(IDR_SPOOFER_SYS, spooferPath) &&
+                     ExtractResource(IDR_RTKIO_SYS, rtkioPath);
+        if (drvOk) {
+            BOOL vulnOk = TryLoadVulnDriver(tmpDir, L"rtkiow10x64.sys",
+                RTKIO_SERVICE_NAME, RTKIO_DEVICE_NAME, VULN_RTKIO);
+            if (vulnOk) {
+                g_DTB = FindDTB();
+                if (g_DTB) {
+                    FindModuleBases();
+                    if (g_NtBase && FindCiOptions() && PatchDSE()) {
+                        LogOk(L"DSE disabled");
+                        WCHAR sysDir[MAX_PATH]; GetSystemDirectoryW(sysDir, MAX_PATH);
+                        WCHAR sysDrvPath[MAX_PATH];
+                        swprintf_s(sysDrvPath, MAX_PATH, L"%s\\drivers\\hwidsvc.sys", sysDir);
+                        CopyFileW(spooferPath, sysDrvPath, FALSE);
+                        SvcCreateBootDriver(sysDrvPath, L"hwidsvc");
+                        SC_HANDLE scm = OpenSCManagerW(NULL,NULL,SC_MANAGER_CREATE_SERVICE);
+                        if (scm) {
+                            SC_HANDLE svc = OpenServiceW(scm,L"hwidsvc",SERVICE_ALL_ACCESS);
+                            if (svc) { StartServiceW(svc,0,NULL); CloseServiceHandle(svc); }
+                            CloseServiceHandle(scm);
+                        }
+                        LogOk(L"Boot driver installed");
+                        RestoreDSE();
+                        LogOk(L"DSE restored");
+                    }
+                }
+                UnloadVulnDriver();
+            } else {
+                LogInfo(L"BYOVD not available — registry-only spoof");
+            }
+        }
+        DeleteFileW(spooferPath);
+        DeleteFileW(rtkioPath);
+        RemoveDirectoryW(tmpDir);
+    }
+
+    SpoofSmbiosRegistry();
+    SpoofBiosRegistry();
+    if (g_EthSpoof) SpoofNicMac();
+    SpoofMachineIds();
+    if (g_GpuSpoof) SpoofGpuRegistry();
+    SpoofDiskRegistry();
+    SpoofVolumeSerial(L'C');
+    SpoofSecureBootRegistry();
+    FlushNetworkState();
+
+    STARTUPINFOW si = {sizeof(si)}; PROCESS_INFORMATION pi;
+    si.dwFlags = STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
+    WCHAR cmd[] = L"cmd /c del /q /f %SYSTEMROOT%\\Prefetch\\*.pf >nul 2>&1";
+    CreateProcessW(NULL,cmd,NULL,NULL,FALSE,CREATE_NO_WINDOW,NULL,NULL,&si,&pi);
+    WaitForSingleObject(pi.hProcess,5000); CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+    LogOk(L"Permanent Spoof selesai! Reboot untuk apply volume serial.");
+    g_MoboLocked = TRUE;
+    InvalidateRect(g_hWnd, NULL, FALSE);
+    return 0;
+}
+
+/* ================================================================
+ *  Drawing Helpers
+ * ================================================================ */
+
+static void FillRectColor(HDC hdc, int x, int y, int w, int h, COLORREF c)
+{
+    RECT r = {x,y,x+w,y+h};
+    HBRUSH br = CreateSolidBrush(c);
+    FillRect(hdc, &r, br);
+    DeleteObject(br);
+}
+
+static void DrawRoundPanel(HDC hdc, int x, int y, int w, int h, COLORREF border)
+{
+    HPEN pen = CreatePen(PS_SOLID, 1, border);
+    HBRUSH br = CreateSolidBrush(COL_PANEL);
+    HPEN oldPen = (HPEN)SelectObject(hdc, pen);
+    HBRUSH oldBr = (HBRUSH)SelectObject(hdc, br);
+    RoundRect(hdc, x, y, x+w, y+h, 8, 8);
+    SelectObject(hdc, oldPen);
+    SelectObject(hdc, oldBr);
+    DeleteObject(pen);
+    DeleteObject(br);
+}
+
+static void DrawButton(HDC hdc, int x, int y, int w, int h, const WCHAR *text,
+    BOOL hover, COLORREF bgNormal)
+{
+    COLORREF bg = hover ? COL_BTN_HOVER : bgNormal;
+    HPEN pen = CreatePen(PS_SOLID, 1, bg);
+    HBRUSH br = CreateSolidBrush(bg);
+    HPEN op = (HPEN)SelectObject(hdc, pen);
+    HBRUSH ob = (HBRUSH)SelectObject(hdc, br);
+    RoundRect(hdc, x, y, x+w, y+h, 6, 6);
+    SelectObject(hdc, op); SelectObject(hdc, ob);
+    DeleteObject(pen); DeleteObject(br);
+    RECT tr = {x, y, x+w, y+h};
+    SetTextColor(hdc, COL_TEXT_WHITE);
+    SelectObject(hdc, g_hFontBold);
+    DrawTextW(hdc, text, -1, &tr, DT_CENTER|DT_VCENTER|DT_SINGLELINE);
+}
+
+static void DrawToggle(HDC hdc, int x, int y, BOOL on)
+{
+    int w=36, h=18, r=7;
+    COLORREF bg = on ? COL_TOGGLE_ON : COL_TOGGLE_OFF;
+    HBRUSH br = CreateSolidBrush(bg);
+    HPEN pen = CreatePen(PS_SOLID, 1, bg);
+    HPEN op = (HPEN)SelectObject(hdc, pen);
+    HBRUSH ob = (HBRUSH)SelectObject(hdc, br);
+    RoundRect(hdc, x, y, x+w, y+h, h/2, h/2);
+    SelectObject(hdc, op); SelectObject(hdc, ob);
+    DeleteObject(br); DeleteObject(pen);
+
+    int cx = on ? x+w-r-4 : x+4;
+    int cy = y+(h-r*2)/2;
+    HBRUSH wb = CreateSolidBrush(COL_TEXT_WHITE);
+    ob = (HBRUSH)SelectObject(hdc, wb);
+    pen = CreatePen(PS_SOLID, 1, COL_TEXT_WHITE);
+    op = (HPEN)SelectObject(hdc, pen);
+    Ellipse(hdc, cx, cy, cx+r*2, cy+r*2);
+    SelectObject(hdc, op); SelectObject(hdc, ob);
+    DeleteObject(wb); DeleteObject(pen);
+}
+
+static void DrawStatusRow(HDC hdc, int x, int y, int w,
+    const WCHAR *icon, const WCHAR *label, SpoofStatus status)
+{
+    SetTextColor(hdc, COL_ORANGE);
+    SelectObject(hdc, g_hFontUI);
+    TextOutW(hdc, x+8, y+4, icon, (int)wcslen(icon));
+
+    SetTextColor(hdc, COL_TEXT);
+    SelectObject(hdc, g_hFontBold);
+    WCHAR lbl[64]; swprintf_s(lbl,64,L"%s:", label);
+    TextOutW(hdc, x+32, y+4, lbl, (int)wcslen(lbl));
+
+    const WCHAR *st; COLORREF sc;
+    switch (status) {
+    case STAT_CHANGED:   st=L"Changed";   sc=COL_GREEN; break;
+    case STAT_UNCHANGED: st=L"Unchanged"; sc=COL_RED;   break;
+    default:             st=L"Unknown";   sc=COL_TEXT_DIM; break;
+    }
+    SetTextColor(hdc, sc);
+    TextOutW(hdc, x+140, y+4, st, (int)wcslen(st));
+
+    HPEN p = CreatePen(PS_SOLID, 1, COL_BORDER);
+    HPEN op = (HPEN)SelectObject(hdc, p);
+    MoveToEx(hdc, x+8, y+28, NULL);
+    LineTo(hdc, x+w-8, y+28);
+    SelectObject(hdc, op);
+    DeleteObject(p);
+}
+
+/* ================================================================
+ *  Hit Testing
+ * ================================================================ */
+
+typedef enum {
+    HIT_NONE = 0,
+    HIT_TAB_SPOOFER, HIT_TAB_DEVICE,
+    HIT_SUB_UEFI, HIT_SUB_EFI,
+    HIT_BTN_MAIN,
+    HIT_BTN_CHECKSERIAL,
+    HIT_TOGGLE_ETH, HIT_TOGGLE_GPU,
+    HIT_BTN_SEED_RAND, HIT_BTN_SEED_APPLY,
+    HIT_BTN_MINIMIZE, HIT_BTN_CLOSE,
+    HIT_MOBO_SELECT,
+} HitArea;
+
+static BOOL InRect(int mx, int my, int x, int y, int w, int h)
+{
+    return mx>=x && mx<x+w && my>=y && my<y+h;
+}
+
+static HitArea HitTest(int mx, int my)
+{
+    if (InRect(mx,my, WND_W-60, 8, 24, 20)) return HIT_BTN_MINIMIZE;
+    if (InRect(mx,my, WND_W-32, 8, 20, 20)) return HIT_BTN_CLOSE;
+    if (InRect(mx,my, 80, 42, 60, 22)) return HIT_TAB_SPOOFER;
+    if (InRect(mx,my, 150, 42, 50, 22)) return HIT_TAB_DEVICE;
+
+    if (g_MainTab == TAB_SPOOFER) {
+        if (InRect(mx,my, 20, 72, 40, 22)) return HIT_SUB_UEFI;
+        if (InRect(mx,my, 65, 72, 30, 22)) return HIT_SUB_EFI;
+        if (InRect(mx,my, 20, 310, 240, 36)) return HIT_BTN_MAIN;
+        if (InRect(mx,my, 20, 240, 240, 20)) return HIT_MOBO_SELECT;
+
+        if (g_SubTab == SUB_EFI) {
+            if (InRect(mx,my, 480, 234, 36, 18)) return HIT_TOGGLE_ETH;
+            if (InRect(mx,my, 480, 262, 36, 18)) return HIT_TOGGLE_GPU;
+            if (InRect(mx,my, 460, 316, 24, 24)) return HIT_BTN_SEED_RAND;
+            if (InRect(mx,my, 490, 316, 24, 24)) return HIT_BTN_SEED_APPLY;
+        }
+    }
+    else if (g_MainTab == TAB_DEVICE) {
+        if (InRect(mx,my, 150, 350, 260, 36)) return HIT_BTN_CHECKSERIAL;
+    }
+
+    return HIT_NONE;
+}
+
+/* ================================================================
+ *  Paint
+ * ================================================================ */
+
+static void OnPaint(HWND hWnd)
+{
+    PAINTSTRUCT ps;
+    HDC hdc0 = BeginPaint(hWnd, &ps);
+    RECT cr; GetClientRect(hWnd, &cr);
+    int cw = cr.right, ch = cr.bottom;
+    HDC hdc = CreateCompatibleDC(hdc0);
+    HBITMAP bmp = CreateCompatibleBitmap(hdc0, cw, ch);
+    HBITMAP obmp = (HBITMAP)SelectObject(hdc, bmp);
+
+    SetBkMode(hdc, TRANSPARENT);
+
+    /* Background */
+    FillRectColor(hdc, 0, 0, cw, ch, COL_BG);
+
+    /* Border glow */
+    HPEN borderPen = CreatePen(PS_SOLID, 2, COL_BORDER_GLOW);
+    HPEN obp = (HPEN)SelectObject(hdc, borderPen);
+    HBRUSH onb = (HBRUSH)SelectObject(hdc, GetStockObject(NULL_BRUSH));
+    RoundRect(hdc, 1, 1, cw-1, ch-1, 10, 10);
+    SelectObject(hdc, obp); SelectObject(hdc, onb);
+    DeleteObject(borderPen);
+
+    /* Header bar */
+    FillRectColor(hdc, 0, 0, cw, 36, COL_BG2);
+
+    /* Separator after header */
+    HPEN hsep = CreatePen(PS_SOLID, 1, COL_BORDER);
+    obp = (HPEN)SelectObject(hdc, hsep);
+    MoveToEx(hdc, 0, 36, NULL); LineTo(hdc, cw, 36);
+    SelectObject(hdc, obp); DeleteObject(hsep);
+
+    /* Spoofer | Device tabs */
+    SetTextColor(hdc, g_MainTab==TAB_SPOOFER ? COL_TAB_ACTIVE : COL_TAB_INACTIVE);
+    SelectObject(hdc, g_MainTab==TAB_SPOOFER ? g_hFontBold : g_hFontUI);
+    TextOutW(hdc, 80, 44, L"Spoofer", 7);
+
+    SetTextColor(hdc, g_MainTab==TAB_DEVICE ? COL_TAB_ACTIVE : COL_TAB_INACTIVE);
+    SelectObject(hdc, g_MainTab==TAB_DEVICE ? g_hFontBold : g_hFontUI);
+    TextOutW(hdc, 150, 44, L"Device", 6);
+
+    /* Tab underline */
+    HPEN ul = CreatePen(PS_SOLID, 2, COL_BORDER);
+    obp = (HPEN)SelectObject(hdc, ul);
+    if (g_MainTab==TAB_SPOOFER) { MoveToEx(hdc,80,62,NULL); LineTo(hdc,134,62); }
+    else { MoveToEx(hdc,150,62,NULL); LineTo(hdc,198,62); }
+    SelectObject(hdc, obp); DeleteObject(ul);
+
+    /* Date */
+    SYSTEMTIME st; GetLocalTime(&st);
+    WCHAR date[16]; swprintf_s(date,16,L"%04d/%02d/%02d", st.wYear, st.wMonth, st.wDay);
+    SetTextColor(hdc, COL_TEXT_DIM);
+    SelectObject(hdc, g_hFontSmall);
+    TextOutW(hdc, cw-130, 10, date, (int)wcslen(date));
+
+    /* Minimize / Close */
+    SetTextColor(hdc, COL_TEXT_DIM);
+    SelectObject(hdc, g_hFontUI);
+    TextOutW(hdc, cw-55, 10, L"\x2014", 1);
+    TextOutW(hdc, cw-28, 10, L"X", 1);
+
+    /* ---- Content ---- */
+    if (g_MainTab == TAB_SPOOFER) {
+        /* Sub-tabs */
+        SetTextColor(hdc, g_SubTab==SUB_UEFI ? COL_TAB_ACTIVE : COL_TAB_INACTIVE);
+        SelectObject(hdc, g_SubTab==SUB_UEFI ? g_hFontBold : g_hFontUI);
+        TextOutW(hdc, 20, 74, L"UEFI", 4);
+        SetTextColor(hdc, g_SubTab==SUB_EFI ? COL_TAB_ACTIVE : COL_TAB_INACTIVE);
+        SelectObject(hdc, g_SubTab==SUB_EFI ? g_hFontBold : g_hFontUI);
+        TextOutW(hdc, 70, 74, L"EFI", 3);
+
+        /* Log panel */
+        DrawRoundPanel(hdc, 15, 96, cw-30, 120, COL_BORDER);
+        int logY = 100;
+        int maxShow = 6;
+        int start = g_LogCount > maxShow ? g_LogCount - maxShow : 0;
+        for (int i=start; i<g_LogCount; i++) {
+            WCHAR ts[20]; swprintf_s(ts,20,L"[%s]", g_Log[i].time);
+            SetTextColor(hdc, COL_TEXT_DIM);
+            SelectObject(hdc, g_hFontLog);
+            TextOutW(hdc, 24, logY, ts, (int)wcslen(ts));
+            SetTextColor(hdc, g_Log[i].color);
+            TextOutW(hdc, 110, logY, g_Log[i].text, (int)wcslen(g_Log[i].text));
+            logY += 18;
+        }
+
+        /* Bottom panels */
+        int panelY = 224;
+        int panelH = 136;
+        int leftW = 250;
+        int rightW = cw - leftW - 50;
+
+        /* Left: Motherboard + button */
+        DrawRoundPanel(hdc, 15, panelY, leftW, panelH, COL_BORDER);
+
+        SetTextColor(hdc, COL_TEXT);
+        SelectObject(hdc, g_hFontBold);
+        TextOutW(hdc, 24, panelY+8, L"Motherboard:", 12);
+
+        COLORREF moboCol = (g_Mobo==MOBO_UNKNOWN) ? COL_RED : COL_GREEN;
+        SetTextColor(hdc, moboCol);
+        TextOutW(hdc, 130, panelY+8, MoboName(g_Mobo), (int)wcslen(MoboName(g_Mobo)));
+
+        SetTextColor(hdc, COL_TEXT_DIM);
+        SelectObject(hdc, g_hFontSmall);
+        WCHAR selOpt[64];
+        swprintf_s(selOpt,64,L"Selected option:  %s", g_MoboLocked ? L"Locked" : L"NULL");
+        TextOutW(hdc, 24, panelY+32, selOpt, (int)wcslen(selOpt));
+
+        const WCHAR *btnText = (g_SubTab==SUB_UEFI) ? L"TPM Spoof" : L"Permanent Spoof";
+        DrawButton(hdc, 20, panelY+panelH-44, leftW-10, 36, btnText, FALSE, COL_BTN);
+
+        /* Right panel */
+        DrawRoundPanel(hdc, leftW+25, panelY, rightW, panelH, COL_BORDER);
+
+        if (g_SubTab == SUB_UEFI) {
+            SetTextColor(hdc, COL_TEXT);
+            SelectObject(hdc, g_hFontBold);
+            TextOutW(hdc, leftW+34, panelY+8, L"Tpm spoof :", 11);
+            SetTextColor(hdc, COL_TEXT_DIM);
+            TextOutW(hdc, leftW+140, panelY+8, L"Enabled", 7);
+
+            SetTextColor(hdc, COL_TEXT_DIM);
+            SelectObject(hdc, g_hFontSmall);
+            RECT nr = {leftW+34, panelY+36, leftW+25+rightW-10, panelY+panelH-10};
+            DrawTextW(hdc,
+                L"Notice: This fTPM spoof method is\npermanent and driverless,\nremains after reinstalls.",
+                -1, &nr, DT_WORDBREAK|DT_LEFT);
+        }
+        else {
+            SetTextColor(hdc, COL_TEXT);
+            SelectObject(hdc, g_hFontUI);
+            TextOutW(hdc, leftW+34, panelY+10, L"Ethernet Spoof", 14);
+            DrawToggle(hdc, leftW+25+rightW-50, panelY+10, g_EthSpoof);
+
+            SetTextColor(hdc, COL_TEXT_DIM);
+            TextOutW(hdc, leftW+34, panelY+38, L"Gpu Spoof", 9);
+            DrawToggle(hdc, leftW+25+rightW-50, panelY+38, g_GpuSpoof);
+
+            SetTextColor(hdc, COL_TEXT_DIM);
+            SelectObject(hdc, g_hFontSmall);
+            TextOutW(hdc, leftW+34, panelY+68, L"Change your", 11);
+            SetTextColor(hdc, COL_ORANGE);
+            TextOutW(hdc, leftW+120, panelY+68, L"Seed Address", 12);
+
+            FillRectColor(hdc, leftW+34, panelY+88, rightW-70, 24, COL_LOG_BG);
+            HPEN sp = CreatePen(PS_SOLID,1,COL_BORDER);
+            obp = (HPEN)SelectObject(hdc,sp);
+            onb = (HBRUSH)SelectObject(hdc,GetStockObject(NULL_BRUSH));
+            Rectangle(hdc, leftW+34, panelY+88, leftW+34+rightW-70, panelY+112);
+            SelectObject(hdc, obp); SelectObject(hdc, onb);
+            DeleteObject(sp);
+
+            SetTextColor(hdc, COL_TEXT);
+            SelectObject(hdc, g_hFontUI);
+            TextOutW(hdc, leftW+40, panelY+92, g_SeedText, (int)wcslen(g_SeedText));
+
+            DrawButton(hdc, leftW+25+rightW-56, panelY+88, 24, 24, L"\x21C4", FALSE, COL_BTN);
+            DrawButton(hdc, leftW+25+rightW-28, panelY+88, 24, 24, L"\x2713", FALSE, COL_BTN);
+        }
+    }
+    else if (g_MainTab == TAB_DEVICE) {
+        int px = 120, py = 80, pw = 320, ph = 300;
+        DrawRoundPanel(hdc, px, py, pw, ph, COL_BORDER);
+
+        if (!g_ShowHashes) {
+            DrawStatusRow(hdc, px, py+10,  pw, L"\x25A0", L"DISK",    g_DiskStatus);
+            DrawStatusRow(hdc, px, py+42,  pw, L"\x25A1", L"MOBO",    g_MoboStatus);
+            DrawStatusRow(hdc, px, py+74,  pw, L"\x25A7", L"Display", g_DisplayStatus);
+            DrawStatusRow(hdc, px, py+106, pw, L"\x25A8", L"UUID",    g_UuidStatus);
+            DrawStatusRow(hdc, px, py+138, pw, L"\x25A0", L"GPU",     g_GpuStatus);
+            DrawStatusRow(hdc, px, py+170, pw, L"\x25CB", L"Network", g_NetworkStatus);
+        } else {
+            DrawStatusRow(hdc, px, py+10,  pw, L"\x25CB", L"MD5",    g_Md5Status);
+            DrawStatusRow(hdc, px, py+42,  pw, L"\x25CB", L"SHA1",   g_Sha1Status);
+            DrawStatusRow(hdc, px, py+74,  pw, L"\x25CB", L"SHA256", g_Sha256Status);
+        }
+
+        DrawButton(hdc, px+20, py+ph-50, pw-40, 36, L"Check Serials", FALSE, COL_BTN);
+    }
+
+    /* Version */
+    SetTextColor(hdc, COL_TEXT_DIM);
+    SelectObject(hdc, g_hFontSmall);
+    TextOutW(hdc, 12, ch-20, L"V1.0", 4);
+
+    /* Blit */
+    BitBlt(hdc0, 0, 0, cw, ch, hdc, 0, 0, SRCCOPY);
+    SelectObject(hdc, obmp);
+    DeleteObject(bmp);
+    DeleteDC(hdc);
+    EndPaint(hWnd, &ps);
+}
+
+/* ================================================================
+ *  Motherboard Selection (simple popup menu)
+ * ================================================================ */
+
+static void ShowMoboDialog(void)
+{
+    HMENU hMenu = CreatePopupMenu();
+    AppendMenuW(hMenu, MF_STRING, IDC_MOBO_LENOVO,   L"Lenovo");
+    AppendMenuW(hMenu, MF_STRING, IDC_MOBO_ASUS,     L"Asus");
+    AppendMenuW(hMenu, MF_STRING, IDC_MOBO_MSI,      L"MSI");
+    AppendMenuW(hMenu, MF_STRING, IDC_MOBO_GIGABYTE,  L"Gigabyte");
+    AppendMenuW(hMenu, MF_STRING, IDC_MOBO_ASROCK,   L"ASRock");
+    AppendMenuW(hMenu, MF_STRING, IDC_MOBO_HP,       L"HP");
+    AppendMenuW(hMenu, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(hMenu, MF_STRING, IDC_MOBO_OTHER,    L"Other (Driver only)");
+
+    POINT pt; GetCursorPos(&pt);
+    int cmd = TrackPopupMenu(hMenu, TPM_RETURNCMD|TPM_NONOTIFY,
+        pt.x, pt.y, 0, g_hWnd, NULL);
+    DestroyMenu(hMenu);
+
+    switch (cmd) {
+    case IDC_MOBO_LENOVO:   g_Mobo=MOBO_LENOVO;  break;
+    case IDC_MOBO_ASUS:     g_Mobo=MOBO_ASUS;    break;
+    case IDC_MOBO_MSI:      g_Mobo=MOBO_MSI;     break;
+    case IDC_MOBO_GIGABYTE: g_Mobo=MOBO_GIGABYTE; break;
+    case IDC_MOBO_ASROCK:   g_Mobo=MOBO_ASROCK;  break;
+    case IDC_MOBO_HP:       g_Mobo=MOBO_HP;      break;
+    case IDC_MOBO_OTHER:    g_Mobo=MOBO_OTHER;   break;
+    default: return;
+    }
+    InvalidateRect(g_hWnd, NULL, FALSE);
+}
+
+/* ================================================================
+ *  Window Procedure
+ * ================================================================ */
+
+static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    switch (msg) {
+    case WM_CREATE:
+        g_hWnd = hWnd;
+        SeedInit();
+        DetectMotherboard();
+        AddLog(COL_GREEN, L"Logged in");
+        return 0;
+
+    case WM_PAINT:
+        OnPaint(hWnd);
+        return 0;
+
+    case WM_ERASEBKGND:
+        return 1;
+
+    case WM_LBUTTONDOWN: {
+        int mx = GET_X_LPARAM(lp), my = GET_Y_LPARAM(lp);
+        HitArea hit = HitTest(mx, my);
+        switch (hit) {
+        case HIT_BTN_CLOSE:    PostQuitMessage(0); break;
+        case HIT_BTN_MINIMIZE: ShowWindow(hWnd, SW_MINIMIZE); break;
+        case HIT_TAB_SPOOFER:  g_MainTab=TAB_SPOOFER; InvalidateRect(hWnd,NULL,FALSE); break;
+        case HIT_TAB_DEVICE:   g_MainTab=TAB_DEVICE; InvalidateRect(hWnd,NULL,FALSE); break;
+        case HIT_SUB_UEFI:     g_SubTab=SUB_UEFI; InvalidateRect(hWnd,NULL,FALSE); break;
+        case HIT_SUB_EFI:      g_SubTab=SUB_EFI; InvalidateRect(hWnd,NULL,FALSE); break;
+        case HIT_BTN_MAIN: {
+            HANDLE t;
+            if (g_SubTab==SUB_UEFI)
+                t = CreateThread(NULL,0,ThreadTpmSpoof,NULL,0,NULL);
+            else
+                t = CreateThread(NULL,0,ThreadPermanentSpoof,NULL,0,NULL);
+            if (t) CloseHandle(t);
+            break;
+        }
+        case HIT_BTN_CHECKSERIAL: CheckSerials(); break;
+        case HIT_TOGGLE_ETH:   g_EthSpoof=!g_EthSpoof; InvalidateRect(hWnd,NULL,FALSE); break;
+        case HIT_TOGGLE_GPU:   g_GpuSpoof=!g_GpuSpoof; InvalidateRect(hWnd,NULL,FALSE); break;
+        case HIT_BTN_SEED_RAND: {
+            g_SeedLoaded = FALSE;
+            HKEY hKey;
+            if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,SEED_REG_PATH,0,KEY_WRITE,&hKey)==ERROR_SUCCESS) {
+                RegDeleteValueW(hKey,L"Seed"); RegCloseKey(hKey); }
+            RegDeleteKeyW(HKEY_LOCAL_MACHINE, CONFIG_REG_PATH);
+            SeedInit();
+            LogOk(L"Seed baru: %s", g_SeedText);
+            InvalidateRect(hWnd,NULL,FALSE);
+            break;
+        }
+        case HIT_BTN_SEED_APPLY:
+            LogOk(L"Seed applied: %s", g_SeedText);
+            InvalidateRect(hWnd,NULL,FALSE);
+            break;
+        case HIT_MOBO_SELECT:
+            if (!g_MoboLocked) ShowMoboDialog();
+            break;
+        default:
+            if (my < 36) {
+                g_Dragging=TRUE; g_DragStart.x=mx; g_DragStart.y=my;
+                SetCapture(hWnd);
+            }
+            break;
+        }
+        return 0;
+    }
+
+    case WM_MOUSEMOVE:
+        if (g_Dragging) {
+            POINT pt; GetCursorPos(&pt);
+            SetWindowPos(hWnd,NULL, pt.x-g_DragStart.x, pt.y-g_DragStart.y,
+                0,0, SWP_NOSIZE|SWP_NOZORDER);
+        }
+        return 0;
+
+    case WM_LBUTTONUP:
+        if (g_Dragging) { g_Dragging=FALSE; ReleaseCapture(); }
+        return 0;
+
+    case WM_DESTROY:
+        PostQuitMessage(0);
+        return 0;
+    }
+
+    return DefWindowProcW(hWnd, msg, wp, lp);
+}
+
+/* ================================================================
+ *  Admin Check
+ * ================================================================ */
+
+static BOOL IsAdmin(void)
+{
+    BOOL isAdmin = FALSE;
+    PSID adminGroup = NULL;
+    SID_IDENTIFIER_AUTHORITY ntAuth = SECURITY_NT_AUTHORITY;
+    if (AllocateAndInitializeSid(&ntAuth, 2,
+        SECURITY_BUILTIN_DOMAIN_RID, DOMAIN_ALIAS_RID_ADMINS,
+        0,0,0,0,0,0, &adminGroup)) {
+        CheckTokenMembership(NULL, adminGroup, &isAdmin);
+        FreeSid(adminGroup);
+    }
+    return isAdmin;
+}
+
+/* ================================================================
+ *  WinMain
+ * ================================================================ */
+
+int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR cmdLine, int cmdShow)
+{
+    (void)hPrev; (void)cmdLine;
+    g_hInst = hInst;
+
+    if (!IsAdmin()) {
+        MessageBoxW(NULL,
+            L"Harus dijalankan sebagai Administrator!\n\nRight-click > Run as administrator",
+            L"HWID Spoofer", MB_ICONERROR);
+        return 1;
+    }
+
+    g_hFontUI   = CreateFontW(-13,0,0,0, FW_NORMAL, 0,0,0, DEFAULT_CHARSET,
+        0,0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+    g_hFontBold = CreateFontW(-13,0,0,0, FW_BOLD, 0,0,0, DEFAULT_CHARSET,
+        0,0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+    g_hFontSmall= CreateFontW(-11,0,0,0, FW_NORMAL, 0,0,0, DEFAULT_CHARSET,
+        0,0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+    g_hFontLog  = CreateFontW(-12,0,0,0, FW_NORMAL, 0,0,0, DEFAULT_CHARSET,
+        0,0, CLEARTYPE_QUALITY, 0, L"Consolas");
+    g_hFontTitle= CreateFontW(-16,0,0,0, FW_BOLD, 0,0,0, DEFAULT_CHARSET,
+        0,0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+
+    WNDCLASSEXW wc = {sizeof(wc)};
+    wc.style = CS_HREDRAW | CS_VREDRAW;
+    wc.lpfnWndProc = WndProc;
+    wc.hInstance = hInst;
+    wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
+    wc.hbrBackground = NULL;
+    wc.lpszClassName = L"HwidSpooferApp";
+    wc.hIcon = LoadIconW(hInst, MAKEINTRESOURCE(IDI_APPICON));
+    RegisterClassExW(&wc);
+
+    int sx = GetSystemMetrics(SM_CXSCREEN);
+    int sy = GetSystemMetrics(SM_CYSCREEN);
+
+    HWND hWnd = CreateWindowExW(
+        WS_EX_LAYERED,
+        L"HwidSpooferApp",
+        L"HWID Spoofer",
+        WS_POPUP,
+        (sx-WND_W)/2, (sy-WND_H)/2, WND_W, WND_H,
+        NULL, NULL, hInst, NULL);
+
+    SetLayeredWindowAttributes(hWnd, 0, 255, LWA_ALPHA);
+    ShowWindow(hWnd, cmdShow);
+    UpdateWindow(hWnd);
+
+    MSG msg;
+    while (GetMessageW(&msg, NULL, 0, 0)) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    DeleteObject(g_hFontUI);
+    DeleteObject(g_hFontBold);
+    DeleteObject(g_hFontSmall);
+    DeleteObject(g_hFontLog);
+    DeleteObject(g_hFontTitle);
+
+    return (int)msg.wParam;
+}

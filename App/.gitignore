@@ -1,0 +1,14 @@
+# Compiled output
+*.exe
+*.obj
+*.res
+*.pdb
+*.ilk
+*.exp
+*.lib
+
+# Extracted drivers (built by CI or manually)
+drivers/*.sys
+
+# Keep the directory
+!drivers/.gitkeep

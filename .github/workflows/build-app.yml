@@ -1,0 +1,221 @@
+name: Build Spoofer App (Single EXE)
+
+on:
+  push:
+    branches: ['app/**']
+    paths:
+      - 'App/**'
+      - 'Kernel-Driver/src/**'
+      - 'Kernel-Driver/drivers/**'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install WDK
+        run: |
+          $wdkUrl = "https://go.microsoft.com/fwlink/?linkid=2249371"
+          Invoke-WebRequest -Uri $wdkUrl -OutFile "$env:TEMP\wdksetup.exe" -UseBasicParsing
+          Start-Process -FilePath "$env:TEMP\wdksetup.exe" -ArgumentList "/quiet","/norestart","/features","+" -Wait -NoNewWindow
+
+          $wdkRoot = "C:\Program Files (x86)\Windows Kits\10"
+          $versions = Get-ChildItem "$wdkRoot\Include" -Directory -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -match "^10\." } | Sort-Object Name -Descending
+          if ($versions) {
+            Write-Host "WDK version: $($versions[0].Name)"
+          }
+
+      - name: Setup VS Environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      # ---- Step 1: Build kernel driver ----
+      - name: Build Kernel Driver (.sys)
+        working-directory: Kernel-Driver
+        run: |
+          $wdkRoot = "C:\Program Files (x86)\Windows Kits\10"
+          $wdkVer = (Get-ChildItem "$wdkRoot\Include" -Directory |
+            Where-Object { $_.Name -match "^10\." } |
+            Sort-Object Name -Descending)[0].Name
+
+          $incKm = "$wdkRoot\Include\$wdkVer\km"
+          $incCrt = "$wdkRoot\Include\$wdkVer\km\crt"
+          $incShared = "$wdkRoot\Include\$wdkVer\shared"
+          $libKm = "$wdkRoot\Lib\$wdkVer\km\x64"
+
+          if (-not (Test-Path "$incKm\ntddk.h")) {
+            $found = Get-ChildItem "$wdkRoot\Include" -Recurse -Filter "ntddk.h" -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($found) {
+              $incKm = $found.DirectoryName
+              $parentVer = Split-Path (Split-Path $incKm -Parent) -Leaf
+              $incCrt = "$wdkRoot\Include\$parentVer\km\crt"
+              $incShared = "$wdkRoot\Include\$parentVer\shared"
+              $libKm = "$wdkRoot\Lib\$parentVer\km\x64"
+            } else {
+              Write-Error "ntddk.h not found!"
+              exit 1
+            }
+          }
+
+          New-Item -ItemType Directory -Force -Path build | Out-Null
+
+          & cl.exe /kernel /D_AMD64_ /DAMD64 /D_WIN64 /DNTDDI_VERSION=0x0A000007 `
+            /GS- /Gy /Gz /W3 /WX- /Zi /O2 `
+            "/I$incKm" "/I$incCrt" "/I$incShared" `
+            /Fo"build\" /Fd"build\hwid_spoofer.pdb" `
+            /c src\driver.c
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+          & link.exe /DRIVER /SUBSYSTEM:NATIVE /ENTRY:DriverEntry `
+            "/LIBPATH:$libKm" `
+            /DEBUG /PDB:"build\hwid_spoofer.pdb" `
+            build\driver.obj `
+            ntoskrnl.lib hal.lib wdmsec.lib ntstrsafe.lib BufferOverflowFastFailK.lib `
+            /OUT:build\hwid_spoofer.sys
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+          $sz = (Get-Item build\hwid_spoofer.sys).Length
+          Write-Host "Driver built: hwid_spoofer.sys ($sz bytes)"
+
+      - name: Self-sign driver
+        working-directory: Kernel-Driver
+        run: |
+          $cert = New-SelfSignedCertificate `
+            -Type CodeSigningCert `
+            -Subject "CN=HWID Spoofer Test" `
+            -CertStoreLocation Cert:\CurrentUser\My `
+            -NotAfter (Get-Date).AddYears(5)
+
+          $signtoolPaths = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" `
+            -Recurse -Filter "signtool.exe" |
+            Where-Object { $_.FullName -match "x64" }
+          $signtool = $signtoolPaths[0].FullName
+
+          & $signtool sign /fd SHA256 /a /s My /n "HWID Spoofer Test" build\hwid_spoofer.sys
+
+      # ---- Step 2: Prepare drivers for embedding ----
+      - name: Prepare driver resources
+        run: |
+          New-Item -ItemType Directory -Force -Path App\drivers | Out-Null
+          Copy-Item Kernel-Driver\build\hwid_spoofer.sys App\drivers\
+          Copy-Item Kernel-Driver\drivers\rtkiow10x64.sys App\drivers\
+          Write-Host "Drivers copied to App\drivers\"
+          Get-ChildItem App\drivers\
+
+      # ---- Step 3: Build GUI App (single exe with embedded drivers) ----
+      - name: Build App — compile resources
+        working-directory: App
+        run: |
+          Write-Host "Compiling resources (embedding .sys into .exe)..."
+          & rc.exe /nologo app.rc
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "Resource compilation failed"
+            exit 1
+          }
+          Write-Host "Resources compiled: app.res"
+
+      - name: Build App — compile exe
+        working-directory: App
+        run: |
+          Write-Host "Building spoofer.exe..."
+          & cl.exe /nologo /O2 /W3 /DUNICODE /D_UNICODE `
+            /Fe:spoofer.exe spoofer_app.c app.res `
+            /link /SUBSYSTEM:WINDOWS `
+            user32.lib gdi32.lib ntdll.lib advapi32.lib setupapi.lib `
+            iphlpapi.lib shell32.lib comctl32.lib msimg32.lib `
+            /MANIFEST:EMBED /MANIFESTINPUT:spoofer.manifest
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "App build failed"
+            exit 1
+          }
+
+          $sz = (Get-Item spoofer.exe).Length
+          Write-Host "Single-exe built: spoofer.exe ($sz bytes)"
+          Write-Host "All drivers embedded inside the exe!"
+
+      # ---- Step 4: Package release ----
+      - name: Package release
+        run: |
+          New-Item -ItemType Directory -Force -Path release | Out-Null
+
+          # Single exe
+          Copy-Item App\spoofer.exe release\
+
+          # Also include standalone files for advanced users
+          Copy-Item Kernel-Driver\build\hwid_spoofer.sys release\
+          Copy-Item Kernel-Driver\drivers\rtkiow10x64.sys release\
+
+          @"
+          HWID Spoofer — Unified App v1.0 (Single EXE)
+          ==============================================
+
+          Cara pakai:
+          1. Jalankan spoofer.exe sebagai Administrator
+          2. Tab Spoofer > UEFI > TPM Spoof (untuk TPM/fTPM spoof)
+          3. Tab Spoofer > EFI > Permanent Spoof (untuk full spoof + boot driver)
+          4. Tab Device > Check Serials (untuk verifikasi)
+          5. Reboot
+
+          Semua driver sudah embedded di dalam spoofer.exe!
+          Tidak perlu file tambahan.
+
+          Files (untuk advanced users):
+          - spoofer.exe          : Single-exe GUI app (semua embedded)
+          - hwid_spoofer.sys     : Kernel boot driver (standalone)
+          - rtkiow10x64.sys      : BYOVD driver (standalone)
+          "@ | Out-File release\README.txt -Encoding UTF8
+
+          Compress-Archive -Path release\* -DestinationPath "hwid-spoofer-app-v1.0.zip" -Force
+          Write-Host "Release package created"
+          Get-ChildItem release\
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: hwid-spoofer-app
+          path: |
+            release/spoofer.exe
+            release/hwid_spoofer.sys
+            release/rtkiow10x64.sys
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: "app-v1.0-build${{ github.run_number }}"
+          name: "HWID Spoofer App v1.0 — Build #${{ github.run_number }}"
+          body: |
+            ## HWID Spoofer — Unified GUI App v1.0
+
+            **Single EXE** — semua driver embedded, tinggal jalankan!
+
+            Commit: ${{ github.sha }}
+
+            **Fitur:**
+            - Dark theme GUI (Eon-style)
+            - Tab Spoofer: TPM Spoof (UEFI) + Permanent Spoof (EFI)
+            - Tab Device: Check Serials (DISK, MOBO, Display, UUID, GPU, Network)
+            - BYOVD + DSE bypass + boot driver install (otomatis)
+            - Seed-based serial (konsisten setelah reboot)
+            - Ethernet/GPU spoof toggle
+            - Motherboard auto-detect (Lenovo tetap manufacturer)
+            - Prefetch cleanup + network flush
+
+            **Cara pakai:**
+            1. Download `hwid-spoofer-app-v1.0.zip`
+            2. Extract
+            3. Jalankan `spoofer.exe` sebagai Administrator
+            4. Pilih spoof yang diinginkan
+            5. Reboot
+
+          files: |
+            hwid-spoofer-app-v1.0.zip
+          draft: false
+          prerelease: false
+          make_latest: true

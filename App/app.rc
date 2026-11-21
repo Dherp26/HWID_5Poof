@@ -1,0 +1,28 @@
+#include "resource.h"
+
+/* Embedded driver files — packed into single exe */
+IDR_SPOOFER_SYS  RCDATA  "drivers\\hwid_spoofer.sys"
+IDR_RTKIO_SYS    RCDATA  "drivers\\rtkiow10x64.sys"
+
+/* Version info */
+1 VERSIONINFO
+FILEVERSION 1,0,0,0
+PRODUCTVERSION 1,0,0,0
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", "HWID Spoofer - Unified App"
+            VALUE "FileVersion", "1.0.0.0"
+            VALUE "InternalName", "spoofer"
+            VALUE "OriginalFilename", "spoofer.exe"
+            VALUE "ProductName", "HWID Spoofer"
+            VALUE "ProductVersion", "1.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END
