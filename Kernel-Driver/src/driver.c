@@ -366,7 +366,11 @@ static void GenerateConfig(PSPOOF_CONFIG cfg)
     ULONG i;
     RtlZeroMemory(cfg, sizeof(*cfg));
 
-    RandString(cfg->DiskSerial, 20);
+    /* Disk serial: XXXX_XXXX_XXXX_XXXX pattern (hex with underscores) */
+    RtlStringCbPrintfA(cfg->DiskSerial, sizeof(cfg->DiskSerial),
+        "%04X_%04X_%04X_%04X",
+        RngNext() & 0xFFFF, RngNext() & 0xFFFF,
+        RngNext() & 0xFFFF, RngNext() & 0xFFFF);
     RandString(cfg->DiskModel, 16);
     RandString(cfg->DiskFirmware, 8);
 
@@ -480,24 +484,19 @@ static void SpoofSmbiosBuffer(PUCHAR data, ULONG totalSize)
         BOOLEAN spoofUuid = FALSE;
 
         switch (type) {
-        case 1:
+        case 1: /* System — only spoof serial (0x07), keep manufacturer/product */
             if (hdrLen >= 0x08) {
-                spoofIdx[numSpoof++] = data[offset + 0x04];
-                spoofIdx[numSpoof++] = data[offset + 0x05];
                 spoofIdx[numSpoof++] = data[offset + 0x07];
                 if (hdrLen >= 0x18) spoofUuid = TRUE;
             }
             break;
-        case 2:
+        case 2: /* Baseboard — only spoof serial (0x07), keep manufacturer/product */
             if (hdrLen >= 0x08) {
-                spoofIdx[numSpoof++] = data[offset + 0x04];
-                spoofIdx[numSpoof++] = data[offset + 0x05];
                 spoofIdx[numSpoof++] = data[offset + 0x07];
             }
             break;
-        case 3:
+        case 3: /* Chassis — only spoof serial (0x07), keep manufacturer */
             if (hdrLen >= 0x08) {
-                spoofIdx[numSpoof++] = data[offset + 0x04];
                 spoofIdx[numSpoof++] = data[offset + 0x07];
             }
             break;
@@ -521,9 +520,20 @@ static void SpoofSmbiosBuffer(PUCHAR data, ULONG totalSize)
                 ULONG s;
                 for (s = 0; s < numSpoof; s++) {
                     if (spoofIdx[s] == strIdx && spoofIdx[s] != 0) {
+                        /* Lenovo-style serial: 2 uppercase + 6 alphanumeric = 8 chars */
                         ULONG c;
-                        for (c = 0; c < strLen; c++)
-                            data[strStart + c] = RandAlphaNum();
+                        if (strLen >= 8) {
+                            static const CHAR upper[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+                            data[strStart + 0] = upper[RngNext() % 26];
+                            data[strStart + 1] = upper[RngNext() % 26];
+                            for (c = 2; c < 8; c++)
+                                data[strStart + c] = RandAlphaNum();
+                            for (c = 8; c < strLen; c++)
+                                data[strStart + c] = ' ';
+                        } else {
+                            for (c = 0; c < strLen; c++)
+                                data[strStart + c] = RandAlphaNum();
+                        }
                         break;
                     }
                 }
