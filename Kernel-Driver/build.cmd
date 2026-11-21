@@ -73,19 +73,51 @@ if %errorlevel% neq 0 (
 )
 echo [DONE] build\mapper.exe
 
-:: ========== Build Launcher (.exe) ==========
+:: ========== Build Launcher v5 (.exe) ==========
 echo.
-echo [BUILD] Compiling launcher...
+echo [BUILD] Compiling launcher v5 (boot driver edition)...
+
+:: Auto-copy BYOVD driver from drivers\ folder if not in build\
+if not exist build\rtkiow10x64.sys (
+    if exist drivers\rtkiow10x64.sys (
+        copy drivers\rtkiow10x64.sys build\rtkiow10x64.sys >nul
+        echo [INFO] Copied rtkiow10x64.sys from drivers\ to build\
+    )
+)
+
+:: Compile resource file (embeds .sys files into .exe)
+echo [BUILD] Compiling resources...
+if exist build\rtkiow10x64.sys (
+    rc.exe /fo build\launcher.res launcher\launcher.rc
+    if %errorlevel% neq 0 (
+        echo [WARN] Resource compilation failed — building without embedded drivers
+        set "RES_OBJ="
+    ) else (
+        echo [DONE] Resources compiled (drivers embedded)
+        set "RES_OBJ=build\launcher.res"
+    )
+) else (
+    echo [INFO] rtkiow10x64.sys not in build\ — building without embedded drivers
+    echo        Put rtkiow10x64.sys in build\ folder and rebuild for single-exe mode
+    set "RES_OBJ="
+)
+
 cl.exe /O2 /W3 /D_AMD64_ /DUNICODE /D_UNICODE ^
+    /I"launcher" ^
     launcher\launcher.c ^
     /Fe"build\launcher.exe" ^
     /Fo"build\launcher.obj" ^
-    /link ntdll.lib advapi32.lib setupapi.lib iphlpapi.lib ole32.lib
+    /link ntdll.lib advapi32.lib setupapi.lib iphlpapi.lib %RES_OBJ%
 
 if %errorlevel% neq 0 (
     echo [WARN] Launcher compilation failed (non-critical)
 ) else (
     echo [DONE] build\launcher.exe
+    if defined RES_OBJ (
+        echo [INFO] Single-exe mode: drivers embedded in launcher.exe
+    ) else (
+        echo [INFO] External mode: place .sys files in same folder as launcher.exe
+    )
 )
 
 :: ========== Summary ==========
@@ -96,11 +128,12 @@ echo   Driver:   build\hwid_spoofer.sys
 echo   Mapper:   build\mapper.exe
 echo   Launcher: build\launcher.exe
 echo.
-echo   Usage (recommended - launcher with full UI):
-echo     1. Place iqvw64e.sys in build\ folder
+echo   Usage (recommended - boot driver mode):
+echo     1. Place rtkiow10x64.sys (or iqvw64e.sys) in build\ folder
 echo     2. Run: launcher.exe
+echo     3. Reboot — driver loads before Vanguard
 echo.
-echo   Usage (BYOVD - simple mode):
+echo   Usage (BYOVD mapper - manual map mode):
 echo     1. Place iqvw64e.sys in build\ folder
 echo     2. Run: mapper.exe hwid_spoofer.sys
 echo.

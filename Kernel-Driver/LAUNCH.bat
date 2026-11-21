@@ -1,6 +1,6 @@
 @echo off
 setlocal
-title HWID Matrix Spoof — Kernel Engine
+title HWID Spoofer v5 — Boot Driver Engine
 
 :: Check admin
 net session >nul 2>&1
@@ -28,17 +28,24 @@ if not exist "%~dp0build\hwid_spoofer.sys" (
     exit /b 1
 )
 
-:: Check vulnerable driver
-if not exist "%~dp0build\iqvw64e.sys" (
+:: Check vulnerable driver (fallback chain: rtkio > iqvw64e > sawaf64e)
+set VULN_FOUND=0
+if exist "%~dp0build\rtkiow10x64.sys" set VULN_FOUND=1
+if exist "%~dp0build\iqvw64e.sys" set VULN_FOUND=1
+if exist "%~dp0build\sawaf64e.sys" set VULN_FOUND=1
+
+if %VULN_FOUND%==0 (
     echo.
-    echo  [ERROR] iqvw64e.sys not found di build\ folder!
+    echo  [ERROR] Tidak ada vulnerable driver di build\ folder!
     echo.
-    echo  Kamu perlu vulnerable signed driver untuk BYOVD.
-    echo  Taruh iqvw64e.sys di folder build\
+    echo  Taruh salah satu di folder build\:
+    echo    - rtkiow10x64.sys  (Realtek IO - recommended)
+    echo    - iqvw64e.sys      (Intel NAL)
+    echo    - sawaf64e.sys     (Intel NAL renamed)
     echo.
     pause
     exit /b 1
 )
 
-:: Launch
-"%~dp0build\launcher.exe" "%~dp0build\hwid_spoofer.sys" "%~dp0build\iqvw64e.sys"
+:: Launch (launcher handles fallback internally)
+"%~dp0build\launcher.exe" "%~dp0build\hwid_spoofer.sys"

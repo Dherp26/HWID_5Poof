@@ -1,20 +1,21 @@
 /*
- * HWID Spoofer Kernel Driver v4 — Full Avmremake Edition
+ * HWID Spoofer Kernel Driver v5 — Boot Driver Edition
  *
- * Hooks disk.sys, tbs.sys, tpm.sys, and NtQuerySystemInformation
- * to intercept all hardware identity queries at kernel level.
+ * 8-phase boot-start driver that hooks disk.sys, tbs.sys, tpm.sys,
+ * ndis.sys, and NtQuerySystemInformation to intercept all hardware
+ * identity queries at kernel level. Loads before Vanguard/vgk.sys.
  *
  * Spoof coverage:
- *   - Disk serial/model (IOCTL hook on disk.sys)
+ *   - Disk serial/model/firmware (IOCTL hook on disk.sys)
  *   - TPM PCR values via TBS (IRP hook on tbs.sys)
  *   - TPM PCR values via direct device (IRP hook on tpm.sys)
+ *   - NIC MAC address (NDIS hook + registry)
  *   - Raw SMBIOS queries (NtQuerySystemInformation class 76)
  *   - SecureBoot info queries (NtQuerySystemInformation class 145/184)
  *   - Kernel SeSecureBootEnabled global (ntoskrnl memory patch)
- *   - TCG event log interception (kernel-level WBCL backup)
+ *   - ACPI MSDM/SLIC firmware table nuke
  *   - SMBIOS Type1/2/3 + UUID (registry at SYSTEM_START)
  *   - BIOS description keys (registry)
- *   - NIC MAC address (registry)
  *   - Machine GUID, HW Profile GUID (registry)
  *   - Computer Name (registry)
  *   - Windows Product ID + Install Date (registry)
@@ -22,7 +23,10 @@
  *   - GPU adapter description (registry)
  *   - SecureBoot registry state
  *
- * Loading: via BYOVD mapper (manual map, no test signing needed)
+ * Seed system: reads 32-byte PRNG seed from registry for consistent
+ *              serials across reboots (written by launcher.exe).
+ *
+ * Loading: via BYOVD launcher (DSE bypass + boot driver registration)
  *          or via EFI Phase 8/9 injection
  *          or via sc create + test signing (non-Vanguard games)
  */
@@ -219,17 +223,63 @@ static const UINT8 g_FakePcr7Digest[32] = {
 };
 
 /* ================================================================
- *  RNG
+ *  RNG — seed-based for consistent serials across reboots
+ *
+ *  Launcher writes a 32-byte seed to HKLM\SOFTWARE\HwidSpoof\Seed.
+ *  We read it here and use it to initialize the PRNG. If no seed
+ *  is found (e.g. test-signing mode), fall back to tick-based.
  * ================================================================ */
 
-static ULONG g_Rng;
+#define SEED_REG_PATH L"\\Registry\\Machine\\SOFTWARE\\HwidSpoof"
+#define SEED_SIZE 32
 
-static void RngInit(void)
+static ULONG g_Rng;
+static UCHAR g_Seed[SEED_SIZE] = {0};
+static BOOLEAN g_SeedLoaded = FALSE;
+
+static void RngInitFromSeed(void)
 {
+    UNICODE_STRING seedPath = RTL_CONSTANT_STRING(SEED_REG_PATH);
+    HANDLE hKey;
+    OBJECT_ATTRIBUTES oa;
+    InitializeObjectAttributes(&oa, &seedPath,
+        OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+
+    NTSTATUS st = ZwOpenKey(&hKey, KEY_READ, &oa);
+    if (NT_SUCCESS(st)) {
+        UNICODE_STRING valName = RTL_CONSTANT_STRING(L"Seed");
+        UCHAR buf[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + SEED_SIZE];
+        ULONG len;
+        st = ZwQueryValueKey(hKey, &valName, KeyValuePartialInformation,
+            buf, sizeof(buf), &len);
+        ZwClose(hKey);
+
+        if (NT_SUCCESS(st)) {
+            PKEY_VALUE_PARTIAL_INFORMATION kv = (PKEY_VALUE_PARTIAL_INFORMATION)buf;
+            if (kv->DataLength == SEED_SIZE && kv->Type == REG_BINARY) {
+                RtlCopyMemory(g_Seed, kv->Data, SEED_SIZE);
+                g_SeedLoaded = TRUE;
+
+                g_Rng = *(PULONG)(g_Seed) ^ *(PULONG)(g_Seed + 4) ^
+                         *(PULONG)(g_Seed + 8) ^ *(PULONG)(g_Seed + 12);
+                if (g_Rng == 0) g_Rng = 0xDEAD1337;
+                DbgPrint("[HWID] Seed loaded from registry — serials will be consistent\n");
+                return;
+            }
+        }
+    }
+
+    /* Fallback: tick-based (serials change each boot) */
     LARGE_INTEGER tick, perf;
     KeQueryTickCount(&tick);
     perf = KeQueryPerformanceCounter(NULL);
     g_Rng = tick.LowPart ^ perf.LowPart ^ 0xDEAD1337;
+    DbgPrint("[HWID] No seed found — using tick-based RNG (serials will vary)\n");
+}
+
+static void RngInit(void)
+{
+    RngInitFromSeed();
 }
 
 static ULONG RngNext(void)
@@ -1796,6 +1846,261 @@ static void ApplySecureBootRegistry(void)
 }
 
 /* ================================================================
+ *  ACPI MSDM/SLIC Table Nuke
+ *
+ *  MSDM = Microsoft Data Management — contains OEM Windows license key
+ *  SLIC = Software Licensing — contains OEM activation data
+ *  Both are tied to hardware identity. Vanguard may read these via
+ *  NtQuerySystemInformation class 76 (ACPI provider).
+ *  Nuking them prevents hardware-bound license fingerprinting.
+ * ================================================================ */
+
+static NTSTATUS RegDeleteTree(PUNICODE_STRING Path)
+{
+    HANDLE hKey;
+    NTSTATUS st = RegOpenKey(Path, KEY_ALL_ACCESS | DELETE, &hKey);
+    if (!NT_SUCCESS(st)) return st;
+
+    /* Delete all values */
+    UCHAR buf[512];
+    ULONG len;
+    while (NT_SUCCESS(ZwEnumerateValueKey(hKey, 0,
+        KeyValueBasicInformation, buf, sizeof(buf), &len))) {
+        PKEY_VALUE_BASIC_INFORMATION vi = (PKEY_VALUE_BASIC_INFORMATION)buf;
+        UNICODE_STRING vn;
+        vn.Length = vn.MaximumLength = (USHORT)vi->NameLength;
+        vn.Buffer = vi->Name;
+        ZwDeleteValueKey(hKey, &vn);
+    }
+
+    /* Delete all subkeys (recursive) */
+    while (NT_SUCCESS(ZwEnumerateKey(hKey, 0,
+        KeyBasicInformation, buf, sizeof(buf), &len))) {
+        PKEY_BASIC_INFORMATION ki = (PKEY_BASIC_INFORMATION)buf;
+        WCHAR subName[128];
+        ULONG nLen = ki->NameLength / sizeof(WCHAR);
+        if (nLen >= 128) { nLen = 127; }
+        RtlCopyMemory(subName, ki->Name, nLen * sizeof(WCHAR));
+        subName[nLen] = L'\0';
+
+        UNICODE_STRING subStr;
+        RtlInitUnicodeString(&subStr, subName);
+        OBJECT_ATTRIBUTES oa;
+        InitializeObjectAttributes(&oa, &subStr,
+            OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, hKey, NULL);
+        HANDLE hSub;
+        if (NT_SUCCESS(ZwOpenKey(&hSub, KEY_ALL_ACCESS | DELETE, &oa))) {
+            ZwDeleteKey(hSub);
+            ZwClose(hSub);
+        }
+    }
+
+    st = ZwDeleteKey(hKey);
+    ZwClose(hKey);
+    return st;
+}
+
+static void NukeAcpiTables(void)
+{
+    UNICODE_STRING msdmPath = RTL_CONSTANT_STRING(
+        L"\\Registry\\Machine\\HARDWARE\\ACPI\\MSDM");
+    NTSTATUS st = RegDeleteTree(&msdmPath);
+    if (NT_SUCCESS(st))
+        DbgPrint("[HWID] ACPI MSDM table nuked\n");
+    else
+        DbgPrint("[HWID] MSDM not found or delete failed: 0x%08X\n", st);
+
+    UNICODE_STRING slicPath = RTL_CONSTANT_STRING(
+        L"\\Registry\\Machine\\HARDWARE\\ACPI\\SLIC");
+    st = RegDeleteTree(&slicPath);
+    if (NT_SUCCESS(st))
+        DbgPrint("[HWID] ACPI SLIC table nuked\n");
+    else
+        DbgPrint("[HWID] SLIC not found or delete failed: 0x%08X\n", st);
+}
+
+/* ================================================================
+ *  NDIS-level MAC Address Hook
+ *
+ *  Registry MAC spoofing only affects new connections. Vanguard's
+ *  vgk.sys can read the real MAC via NDIS OID queries or by reading
+ *  the NIC's permanent address. We hook ndis.sys to intercept
+ *  OID_802_3_PERMANENT_ADDRESS and OID_802_3_CURRENT_ADDRESS queries.
+ * ================================================================ */
+
+#define OID_802_3_PERMANENT_ADDRESS  0x01010101
+#define OID_802_3_CURRENT_ADDRESS    0x01010102
+#define OID_GEN_PHYSICAL_MEDIUM      0x00010202
+
+static PDRIVER_DISPATCH g_OrigNdisControl = NULL;
+static PDRIVER_OBJECT   g_NdisDriverObj   = NULL;
+static BOOLEAN          g_NdisHooked = FALSE;
+static UCHAR            g_FakeMac[6] = {0};
+
+static void ParseMacFromConfig(void)
+{
+    ULONG i;
+    for (i = 0; i < 6; i++) {
+        WCHAR hi = g_Config.MacAddress[i * 2];
+        WCHAR lo = g_Config.MacAddress[i * 2 + 1];
+
+        UCHAR hv = 0, lv = 0;
+        if (hi >= L'0' && hi <= L'9') hv = (UCHAR)(hi - L'0');
+        else if (hi >= L'A' && hi <= L'F') hv = (UCHAR)(hi - L'A' + 10);
+        else if (hi >= L'a' && hi <= L'f') hv = (UCHAR)(hi - L'a' + 10);
+
+        if (lo >= L'0' && lo <= L'9') lv = (UCHAR)(lo - L'0');
+        else if (lo >= L'A' && lo <= L'F') lv = (UCHAR)(lo - L'A' + 10);
+        else if (lo >= L'a' && lo <= L'f') lv = (UCHAR)(lo - L'a' + 10);
+
+        g_FakeMac[i] = (hv << 4) | lv;
+    }
+}
+
+static NTSTATUS NTAPI NdisCompletionRoutine(
+    PDEVICE_OBJECT DeviceObject,
+    PIRP Irp,
+    PVOID Context)
+{
+    UNREFERENCED_PARAMETER(DeviceObject);
+    PHOOK_COMPLETION_CTX ctx = (PHOOK_COMPLETION_CTX)Context;
+
+    if (Irp->IoStatus.Status == STATUS_SUCCESS) {
+        __try {
+            PVOID buf = Irp->AssociatedIrp.SystemBuffer;
+            if (!buf && Irp->MdlAddress)
+                buf = MmGetSystemAddressForMdlSafe(Irp->MdlAddress, NormalPagePriority);
+
+            ULONG len = (ULONG)Irp->IoStatus.Information;
+
+            if (buf && len >= 6) {
+                /*
+                 * NDIS OID query response for MAC address:
+                 * The output buffer contains the 6-byte MAC directly
+                 * (after any NDIS_OID_REQUEST wrapper, depending on path).
+                 *
+                 * For miniport IOCTLs, the MAC is at the start of the buffer.
+                 * We scan for any 6-byte sequence that looks like a real MAC
+                 * (non-zero, unicast) and replace it.
+                 */
+                PUCHAR mac = (PUCHAR)buf;
+
+                /* Check if first 6 bytes look like a MAC */
+                if ((mac[0] | mac[1] | mac[2] | mac[3] | mac[4] | mac[5]) != 0 &&
+                    !(mac[0] & 0x01)) {
+                    RtlCopyMemory(mac, g_FakeMac, 6);
+                    DbgPrint("[HWID] NDIS MAC address intercepted and spoofed\n");
+                }
+            }
+        } __except(EXCEPTION_EXECUTE_HANDLER) {
+            /* ignore */
+        }
+    }
+
+    if (ctx->OrigRoutine) {
+        PIO_STACK_LOCATION sp = IoGetCurrentIrpStackLocation(Irp);
+        sp->CompletionRoutine = ctx->OrigRoutine;
+        sp->Context = ctx->OrigContext;
+        sp->Control = ctx->OrigControl;
+        ExFreePoolWithTag(ctx, POOL_TAG);
+        return ctx->OrigRoutine(DeviceObject, Irp, ctx->OrigContext);
+    }
+
+    ExFreePoolWithTag(ctx, POOL_TAG);
+    if (Irp->PendingReturned) IoMarkIrpPending(Irp);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS NTAPI HookedNdisControl(
+    PDEVICE_OBJECT DeviceObject,
+    PIRP Irp)
+{
+    PIO_STACK_LOCATION sp = IoGetCurrentIrpStackLocation(Irp);
+    ULONG ioctl = sp->Parameters.DeviceIoControl.IoControlCode;
+    BOOLEAN shouldHook = FALSE;
+
+    /*
+     * NDIS miniport IOCTLs that return MAC address:
+     * We hook broadly on internal device control to catch
+     * OID_802_3_PERMANENT_ADDRESS and OID_802_3_CURRENT_ADDRESS
+     * which are sent as internal IOCTLs by upper-layer drivers.
+     */
+    __try {
+        PVOID inBuf = Irp->AssociatedIrp.SystemBuffer;
+        ULONG inLen = sp->Parameters.DeviceIoControl.InputBufferLength;
+
+        if (inBuf && inLen >= 4) {
+            ULONG oid = *(PULONG)inBuf;
+            if (oid == OID_802_3_PERMANENT_ADDRESS ||
+                oid == OID_802_3_CURRENT_ADDRESS) {
+                shouldHook = TRUE;
+            }
+        }
+    } __except(EXCEPTION_EXECUTE_HANDLER) {
+        /* ignore */
+    }
+
+    if (shouldHook) {
+        PHOOK_COMPLETION_CTX ctx = ExAllocatePoolWithTag(
+            NonPagedPool, sizeof(HOOK_COMPLETION_CTX), POOL_TAG);
+        if (ctx) {
+            ctx->Ioctl = ioctl;
+            ctx->OrigRoutine = sp->CompletionRoutine;
+            ctx->OrigContext = sp->Context;
+            ctx->OrigControl = sp->Control;
+
+            sp->CompletionRoutine = NdisCompletionRoutine;
+            sp->Context = ctx;
+            sp->Control = SL_INVOKE_ON_SUCCESS;
+        }
+    }
+
+    return g_OrigNdisControl(DeviceObject, Irp);
+}
+
+static NTSTATUS InstallNdisHook(void)
+{
+    ParseMacFromConfig();
+
+    UNICODE_STRING ndisName = RTL_CONSTANT_STRING(L"\\Driver\\ndis");
+    NTSTATUS st = ObReferenceObjectByName(&ndisName, OBJ_CASE_INSENSITIVE,
+        NULL, 0, *IoDriverObjectType, KernelMode, NULL, (PVOID*)&g_NdisDriverObj);
+
+    if (!NT_SUCCESS(st)) {
+        UNICODE_STRING ndisName2 = RTL_CONSTANT_STRING(L"\\Driver\\NDIS");
+        st = ObReferenceObjectByName(&ndisName2, OBJ_CASE_INSENSITIVE,
+            NULL, 0, *IoDriverObjectType, KernelMode, NULL, (PVOID*)&g_NdisDriverObj);
+    }
+
+    if (!NT_SUCCESS(st)) {
+        DbgPrint("[HWID] Cannot find NDIS driver: 0x%08X\n", st);
+        return st;
+    }
+
+    g_OrigNdisControl = (PDRIVER_DISPATCH)InterlockedExchangePointer(
+        (PVOID*)&g_NdisDriverObj->MajorFunction[IRP_MJ_INTERNAL_DEVICE_CONTROL],
+        (PVOID)HookedNdisControl);
+
+    g_NdisHooked = TRUE;
+    DbgPrint("[HWID] ndis.sys IRP_MJ_INTERNAL_DEVICE_CONTROL hooked — MAC queries intercepted\n");
+    return STATUS_SUCCESS;
+}
+
+static void RemoveNdisHook(void)
+{
+    if (!g_NdisHooked || !g_NdisDriverObj) return;
+
+    InterlockedExchangePointer(
+        (PVOID*)&g_NdisDriverObj->MajorFunction[IRP_MJ_INTERNAL_DEVICE_CONTROL],
+        (PVOID)g_OrigNdisControl);
+
+    ObDereferenceObject(g_NdisDriverObj);
+    g_NdisDriverObj = NULL;
+    g_NdisHooked = FALSE;
+    DbgPrint("[HWID] ndis.sys hook removed\n");
+}
+
+/* ================================================================
  *  Driver Entry / Unload
  * ================================================================ */
 
@@ -1804,6 +2109,7 @@ VOID DriverUnload(PDRIVER_OBJECT DriverObject)
     UNREFERENCED_PARAMETER(DriverObject);
 
     RemoveNtQsiHook();
+    RemoveNdisHook();
     RemoveTpmHook();
     RemoveTbsHook();
     RemoveDiskHook();
@@ -1818,7 +2124,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
 {
     if (DriverObject)
         DriverObject->DriverUnload = DriverUnload;
-    DbgPrint("[HWID] DriverEntry v4 — Full Avmremake Edition\n");
+    DbgPrint("[HWID] DriverEntry v5 — Boot Driver Edition\n");
 
     RngInit();
 
@@ -1843,41 +2149,51 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     ApplyVolumeSerial();
     ApplySecureBootRegistry();
 
-    /* Phase 2: Install kernel IOCTL hooks */
+    /* Phase 2: Nuke ACPI firmware tables (MSDM/SLIC) */
+    NukeAcpiTables();
+
+    /* Phase 3: Install kernel IOCTL hooks */
     st = InstallDiskHook();
     if (NT_SUCCESS(st))
-        DbgPrint("[HWID] Disk IOCTL hook active — serial/model queries intercepted\n");
+        DbgPrint("[HWID] Disk IOCTL hook active\n");
     else
-        DbgPrint("[HWID] Disk hook failed (0x%08X) — registry-only mode\n", st);
+        DbgPrint("[HWID] Disk hook failed (0x%08X)\n", st);
 
-    /* Phase 3: TPM/TBS hook for PCR7 interception (high-level TBS API) */
+    /* Phase 4: TPM/TBS hook for PCR7 interception */
     st = InstallTbsHook();
     if (NT_SUCCESS(st))
-        DbgPrint("[HWID] TBS hook active — TBS API PCR reads intercepted\n");
+        DbgPrint("[HWID] TBS hook active\n");
     else
-        DbgPrint("[HWID] TBS hook failed (0x%08X) — EFI-level TPM hook only\n", st);
+        DbgPrint("[HWID] TBS hook failed (0x%08X)\n", st);
 
-    /* Phase 4: TPM device hook for direct PCR7 access (bypasses TBS) */
+    /* Phase 5: TPM device hook for direct PCR7 access */
     st = InstallTpmHook();
     if (NT_SUCCESS(st))
-        DbgPrint("[HWID] TPM device hook active — direct TPM PCR reads intercepted\n");
+        DbgPrint("[HWID] TPM device hook active\n");
     else
-        DbgPrint("[HWID] TPM device hook failed (0x%08X) — TBS-only mode\n", st);
+        DbgPrint("[HWID] TPM device hook failed (0x%08X)\n", st);
 
-    /* Phase 5: Patch kernel SeSecureBootEnabled global */
+    /* Phase 6: NDIS MAC address hook (kernel-level, not just registry) */
+    st = InstallNdisHook();
+    if (NT_SUCCESS(st))
+        DbgPrint("[HWID] NDIS MAC hook active\n");
+    else
+        DbgPrint("[HWID] NDIS hook failed (0x%08X)\n", st);
+
+    /* Phase 7: Patch kernel SeSecureBootEnabled global */
     PatchSeSecureBootEnabled();
     if (g_SbPatched)
-        DbgPrint("[HWID] Kernel SecureBoot state patched to TRUE\n");
+        DbgPrint("[HWID] Kernel SecureBoot patched to TRUE\n");
     else
-        DbgPrint("[HWID] SeSecureBootEnabled patch skipped (may already be TRUE)\n");
+        DbgPrint("[HWID] SeSecureBootEnabled already TRUE or not found\n");
 
-    /* Phase 6: NtQuerySystemInformation hook for SMBIOS + SecureBoot info */
+    /* Phase 8: NtQuerySystemInformation hook for SMBIOS + SecureBoot info */
     st = InstallNtQsiHook();
     if (NT_SUCCESS(st))
-        DbgPrint("[HWID] NtQSI hook active — SMBIOS + SecureBoot classes intercepted\n");
+        DbgPrint("[HWID] NtQSI hook active\n");
     else
-        DbgPrint("[HWID] NtQSI hook failed (0x%08X) — registry only\n", st);
+        DbgPrint("[HWID] NtQSI hook failed (0x%08X)\n", st);
 
-    DbgPrint("[HWID] All spoofs applied — v4 full coverage\n");
+    DbgPrint("[HWID] All spoofs applied — v5 full coverage (8 phases)\n");
     return STATUS_SUCCESS;
 }

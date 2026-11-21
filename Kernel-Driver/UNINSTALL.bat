@@ -1,9 +1,9 @@
 @echo off
 setlocal
-title HWID Spoofer Driver - Uninstall
+title HWID Spoofer v5 - Uninstall
 echo.
 echo  =============================================
-echo    HWID Spoofer - Kernel Driver Uninstall
+echo    HWID Spoofer v5 - Full Uninstall
 echo  =============================================
 echo.
 
@@ -14,23 +14,31 @@ if %errorlevel% neq 0 (
     exit /b 1
 )
 
-echo  [STEP 1] Stopping driver...
+echo  [STEP 1] Stopping boot driver...
+sc stop hwidsvc >nul 2>&1
 sc stop hwid_spoofer >nul 2>&1
 echo  [DONE]
 
-echo  [STEP 2] Deleting service...
+echo  [STEP 2] Deleting services...
+sc delete hwidsvc >nul 2>&1
 sc delete hwid_spoofer >nul 2>&1
 echo  [DONE]
 
-echo  [STEP 3] Removing driver file...
+echo  [STEP 3] Removing driver files...
+del "%SystemRoot%\System32\drivers\hwidsvc.sys" >nul 2>&1
 del "%SystemRoot%\System32\drivers\hwid_spoofer.sys" >nul 2>&1
 echo  [DONE]
 
-echo  [STEP 4] Removing driver config from registry...
+echo  [STEP 4] Removing seed from registry...
+reg delete "HKLM\SOFTWARE\HwidSpoof" /f >nul 2>&1
+echo  [DONE]
+
+echo  [STEP 5] Removing service registry entries...
+reg delete "HKLM\SYSTEM\CurrentControlSet\Services\hwidsvc" /f >nul 2>&1
 reg delete "HKLM\SYSTEM\CurrentControlSet\Services\hwid_spoofer" /f >nul 2>&1
 echo  [DONE]
 
-echo  [STEP 5] Disabling test signing...
+echo  [STEP 6] Disabling test signing (if enabled)...
 bcdedit /set testsigning off >nul 2>&1
 bcdedit /set nointegritychecks off >nul 2>&1
 echo  [DONE]

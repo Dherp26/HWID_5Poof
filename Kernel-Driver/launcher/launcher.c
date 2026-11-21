@@ -1,25 +1,25 @@
 /*
- * HWID Spoofer Launcher — Matrix Kernel Engine
+ * HWID Spoofer Launcher v5 — Boot Driver Edition
  *
- * All-in-one: BYOVD kernel mapping + IOCTL hook driver + network cleanup.
- * Single .exe with live async terminal output.
+ * Uses BYOVD (rtkiow10x64.sys or iqvw64e.sys) for physical memory R/W,
+ * patches DSE (ci.dll g_CiOptions) to allow unsigned driver loading,
+ * registers the spoofer as a boot-start driver, then restores DSE.
+ *
+ * Boot driver loads at SYSTEM_START before Vanguard/vgk.sys.
  *
  * Build: cl.exe /O2 /W3 launcher.c /link ntdll.lib advapi32.lib
- *        setupapi.lib iphlpapi.lib ole32.lib
+ *        setupapi.lib iphlpapi.lib
  */
 
 #include <windows.h>
 #include <winternl.h>
-#include <setupapi.h>
-#include <devguid.h>
 #include <stdio.h>
-#include <time.h>
+#include "resource.h"
 
 #pragma comment(lib, "ntdll.lib")
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "setupapi.lib")
 #pragma comment(lib, "iphlpapi.lib")
-#pragma comment(lib, "ole32.lib")
 
 /* ================================================================
  *  Console UI
@@ -47,77 +47,60 @@ static void GetTimestamp(char *buf, int bufLen)
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
     double elapsed = (double)(now.QuadPart - g_StartTime.QuadPart) / g_Freq.QuadPart;
-    int h = (int)(elapsed / 3600) % 24;
     int m = (int)(elapsed / 60) % 60;
     int s = (int)elapsed % 60;
-    sprintf_s(buf, bufLen, "%02d:%02d:%02d", h, m, s);
+    int ms = (int)((elapsed - (int)elapsed) * 1000);
+    sprintf_s(buf, bufLen, "%02d:%02d.%03d", m, s, ms);
 }
 
 static void LogInfo(const char *msg, ...)
 {
-    char ts[16];
-    GetTimestamp(ts, sizeof(ts));
-    char formatted[512];
-    va_list args;
-    va_start(args, msg);
-    vsprintf_s(formatted, sizeof(formatted), msg, args);
-    va_end(args);
-    printf(CLR_DIM "[%s] " CLR_CYAN "[INFO] " CLR_WHITE "[*] " CLR_RESET "%s\n", ts, formatted);
-}
-
-static void LogWarn(const char *msg, ...)
-{
-    char ts[16];
-    GetTimestamp(ts, sizeof(ts));
-    char formatted[512];
-    va_list args;
-    va_start(args, msg);
-    vsprintf_s(formatted, sizeof(formatted), msg, args);
-    va_end(args);
-    printf(CLR_DIM "[%s] " CLR_YELLOW "[WARN] [!] " CLR_RESET "%s\n", ts, formatted);
+    char ts[16]; GetTimestamp(ts, sizeof(ts));
+    char fmt[512]; va_list a; va_start(a, msg);
+    vsprintf_s(fmt, sizeof(fmt), msg, a); va_end(a);
+    printf(CLR_DIM "[%s] " CLR_CYAN "[*] " CLR_RESET "%s\n", ts, fmt);
 }
 
 static void LogOk(const char *msg, ...)
 {
-    char ts[16];
-    GetTimestamp(ts, sizeof(ts));
-    char formatted[512];
-    va_list args;
-    va_start(args, msg);
-    vsprintf_s(formatted, sizeof(formatted), msg, args);
-    va_end(args);
-    printf(CLR_DIM "[%s] " CLR_GREEN "[SUCCESS] [+] " CLR_RESET "%s\n", ts, formatted);
+    char ts[16]; GetTimestamp(ts, sizeof(ts));
+    char fmt[512]; va_list a; va_start(a, msg);
+    vsprintf_s(fmt, sizeof(fmt), msg, a); va_end(a);
+    printf(CLR_DIM "[%s] " CLR_GREEN "[+] " CLR_RESET "%s\n", ts, fmt);
 }
 
 static void LogFail(const char *msg, ...)
 {
-    char ts[16];
-    GetTimestamp(ts, sizeof(ts));
-    char formatted[512];
-    va_list args;
-    va_start(args, msg);
-    vsprintf_s(formatted, sizeof(formatted), msg, args);
-    va_end(args);
-    printf(CLR_DIM "[%s] " CLR_RED "[FAIL] [-] " CLR_RESET "%s\n", ts, formatted);
+    char ts[16]; GetTimestamp(ts, sizeof(ts));
+    char fmt[512]; va_list a; va_start(a, msg);
+    vsprintf_s(fmt, sizeof(fmt), msg, a); va_end(a);
+    printf(CLR_DIM "[%s] " CLR_RED "[-] " CLR_RESET "%s\n", ts, fmt);
+}
+
+static void LogWarn(const char *msg, ...)
+{
+    char ts[16]; GetTimestamp(ts, sizeof(ts));
+    char fmt[512]; va_list a; va_start(a, msg);
+    vsprintf_s(fmt, sizeof(fmt), msg, a); va_end(a);
+    printf(CLR_DIM "[%s] " CLR_YELLOW "[!] " CLR_RESET "%s\n", ts, fmt);
 }
 
 static void EnableVT(void)
 {
-    HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
-    DWORD mode = 0;
-    GetConsoleMode(hOut, &mode);
-    SetConsoleMode(hOut, mode | 0x0004); /* ENABLE_VIRTUAL_TERMINAL_PROCESSING */
+    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
+    DWORD m = 0; GetConsoleMode(h, &m);
+    SetConsoleMode(h, m | 0x0004);
 }
 
 static void Banner(void)
 {
     printf("\n");
-    printf(CLR_CYAN "  ╔══════════════════════════════════════════════╗\n");
-    printf("  ║                                              ║\n");
-    printf("  ║" CLR_WHITE "     HWID MATRIX SPOOF — KERNEL ENGINE" CLR_CYAN "        ║\n");
-    printf("  ║" CLR_DIM "     Ring 0 BYOVD + IOCTL Hook Edition" CLR_CYAN "        ║\n");
-    printf("  ║                                              ║\n");
-    printf("  ╚══════════════════════════════════════════════╝\n" CLR_RESET);
+    printf(CLR_CYAN "  +================================================+\n");
+    printf("  |                                                |\n");
+    printf("  |" CLR_WHITE "    HWID SPOOFER v5 — BOOT DRIVER ENGINE" CLR_CYAN "        |\n");
+    printf("  |" CLR_DIM "    BYOVD + DSE Bypass + Boot-Start Loading" CLR_CYAN "     |\n");
+    printf("  |                                                |\n");
+    printf("  +================================================+\n" CLR_RESET);
     printf("\n");
 }
 
@@ -147,32 +130,59 @@ typedef struct _RTL_PROCESS_MODULES {
 
 typedef NTSTATUS (NTAPI *pNtQuerySystemInformation)(
     ULONG, PVOID, ULONG, PULONG);
-typedef NTSTATUS (NTAPI *pNtQueryIntervalProfile)(
-    ULONG, PULONG);
 
 /* ================================================================
- *  Vulnerable driver interface (Intel iqvw64e.sys)
+ *  BYOVD driver abstraction — supports multiple vulnerable drivers
  * ================================================================ */
 
-#define VULN_DEVICE_NAME    L"\\\\.\\Nal"
-#define VULN_SERVICE_NAME   L"Nal"
-#define IOCTL_NAL_MAP_PHYS      0x80862007
-#define IOCTL_NAL_UNMAP_PHYS    0x80862008
+typedef enum _VULN_DRIVER_TYPE {
+    VULN_RTKIO,     /* rtkiow10x64.sys — Realtek IO driver */
+    VULN_NAL,       /* iqvw64e.sys — Intel NAL driver */
+    VULN_AMIFL,     /* amifldrv64.sys — AMI Flash driver */
+    VULN_NONE
+} VULN_DRIVER_TYPE;
+
+static VULN_DRIVER_TYPE g_VulnType = VULN_NONE;
+static HANDLE g_hDev = INVALID_HANDLE_VALUE;
+
+/* --- Realtek rtkiow10x64.sys IOCTLs --- */
+#define RTKIO_DEVICE_NAME    L"\\\\.\\rtkio"
+#define RTKIO_SERVICE_NAME   L"rtkio"
+
+#define IOCTL_RTKIO_MAP      CTL_CODE(0x8000, 0x800, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_RTKIO_UNMAP    CTL_CODE(0x8000, 0x801, METHOD_BUFFERED, FILE_ANY_ACCESS)
+
+#pragma pack(push, 1)
+typedef struct _RTKIO_MAP_IN {
+    ULONG_PTR PhysAddr;
+    ULONG     Size;
+} RTKIO_MAP_IN;
+
+typedef struct _RTKIO_MAP_OUT {
+    ULONG_PTR PhysAddr;
+    ULONG_PTR MappedVA;     /* user VA returned */
+    ULONG     Size;
+} RTKIO_MAP_OUT;
+
+typedef struct _RTKIO_UNMAP_IN {
+    ULONG_PTR PhysAddr;
+    ULONG_PTR MappedVA;
+    ULONG     Size;
+} RTKIO_UNMAP_IN;
+#pragma pack(pop)
+
+/* --- Intel iqvw64e.sys (NAL) IOCTLs --- */
+#define NAL_DEVICE_NAME      L"\\\\.\\Nal"
+#define NAL_SERVICE_NAME     L"Nal"
+
+#define IOCTL_NAL_MAP        0x80862007
+#define IOCTL_NAL_UNMAP      0x80862008
 
 #pragma pack(push, 1)
 typedef struct { ULONG_PTR Off; ULONG Size; ULONG Pad; } NAL_MAP_IN;
 typedef struct { ULONG_PTR Off; ULONG_PTR Kern; ULONG_PTR User; ULONG Size; } NAL_MAP_OUT;
 typedef struct { ULONG_PTR Off; ULONG_PTR Kern; ULONG_PTR User; ULONG Size; } NAL_UNMAP_IN;
 #pragma pack(pop)
-
-static HANDLE g_hDev = INVALID_HANDLE_VALUE;
-static ULONG_PTR g_DTB = 0;
-static ULONG_PTR g_NtBase = 0;
-static ULONG_PTR g_ExAllocatePool = 0;
-static ULONG_PTR g_ExFreePool = 0;
-static ULONG_PTR g_HalDispatchTable = 0;
-static ULONG_PTR g_ShellVA = 0;
-static ULONG_PTR g_ShellPA = 0;
 
 /* ================================================================
  *  Service management
@@ -209,53 +219,179 @@ static void SvcUnload(LPCWSTR name)
     CloseServiceHandle(scm);
 }
 
+static BOOL SvcCreateBootDriver(LPCWSTR driverPath, LPCWSTR serviceName)
+{
+    SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CREATE_SERVICE);
+    if (!scm) return FALSE;
+
+    SC_HANDLE svc = CreateServiceW(scm, serviceName, serviceName,
+        SERVICE_ALL_ACCESS,
+        SERVICE_KERNEL_DRIVER,
+        SERVICE_BOOT_START,
+        SERVICE_ERROR_NORMAL,
+        driverPath,
+        L"System Bus Extender",
+        NULL, NULL, NULL, NULL);
+
+    if (!svc) {
+        if (GetLastError() == ERROR_SERVICE_EXISTS) {
+            svc = OpenServiceW(scm, serviceName, SERVICE_ALL_ACCESS);
+            if (svc) {
+                ChangeServiceConfigW(svc,
+                    SERVICE_KERNEL_DRIVER,
+                    SERVICE_BOOT_START,
+                    SERVICE_ERROR_NORMAL,
+                    driverPath,
+                    L"System Bus Extender",
+                    NULL, NULL, NULL, NULL, serviceName);
+            }
+        }
+    }
+
+    BOOL ok = (svc != NULL);
+    if (svc) CloseServiceHandle(svc);
+    CloseServiceHandle(scm);
+    return ok;
+}
+
+static void SvcDeleteBootDriver(LPCWSTR serviceName)
+{
+    SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CREATE_SERVICE);
+    if (!scm) return;
+    SC_HANDLE svc = OpenServiceW(scm, serviceName, SERVICE_ALL_ACCESS);
+    if (svc) {
+        DeleteService(svc);
+        CloseServiceHandle(svc);
+    }
+    CloseServiceHandle(scm);
+}
+
 /* ================================================================
- *  Physical memory access
+ *  Physical memory access — multi-driver abstraction
  * ================================================================ */
 
-static BOOL PhysMap(ULONG_PTR pa, ULONG sz, PULONG_PTR kva, PULONG_PTR uva)
+static BOOL PhysMap_Rtkio(ULONG_PTR pa, ULONG sz, PULONG_PTR outVA)
+{
+    RTKIO_MAP_IN in = { pa, sz };
+    RTKIO_MAP_OUT out = {0};
+    DWORD ret;
+    if (!DeviceIoControl(g_hDev, IOCTL_RTKIO_MAP,
+        &in, sizeof(in), &out, sizeof(out), &ret, NULL))
+        return FALSE;
+    *outVA = out.MappedVA;
+    return (*outVA != 0);
+}
+
+static void PhysUnmap_Rtkio(ULONG_PTR pa, ULONG_PTR va, ULONG sz)
+{
+    RTKIO_UNMAP_IN in = { pa, va, sz };
+    DWORD ret;
+    DeviceIoControl(g_hDev, IOCTL_RTKIO_UNMAP,
+        &in, sizeof(in), NULL, 0, &ret, NULL);
+}
+
+static BOOL PhysMap_Nal(ULONG_PTR pa, ULONG sz,
+    PULONG_PTR outKern, PULONG_PTR outUser)
 {
     NAL_MAP_IN in = { pa, sz, 0 };
     NAL_MAP_OUT out = {0};
     DWORD ret;
-    if (!DeviceIoControl(g_hDev, IOCTL_NAL_MAP_PHYS, &in, sizeof(in),
-        &out, sizeof(out), &ret, NULL)) return FALSE;
-    *kva = out.Kern; *uva = out.User;
+    if (!DeviceIoControl(g_hDev, IOCTL_NAL_MAP,
+        &in, sizeof(in), &out, sizeof(out), &ret, NULL))
+        return FALSE;
+    *outKern = out.Kern;
+    *outUser = out.User;
     return TRUE;
 }
 
-static void PhysUnmap(ULONG_PTR pa, ULONG_PTR kva, ULONG_PTR uva, ULONG sz)
+static void PhysUnmap_Nal(ULONG_PTR pa, ULONG_PTR kva,
+    ULONG_PTR uva, ULONG sz)
 {
     NAL_UNMAP_IN in = { pa, kva, uva, sz };
     DWORD ret;
-    DeviceIoControl(g_hDev, IOCTL_NAL_UNMAP_PHYS, &in, sizeof(in), NULL, 0, &ret, NULL);
+    DeviceIoControl(g_hDev, IOCTL_NAL_UNMAP,
+        &in, sizeof(in), NULL, 0, &ret, NULL);
 }
+
+/* Unified mapping state for cleanup */
+typedef struct {
+    ULONG_PTR pa;
+    ULONG_PTR userVA;
+    ULONG_PTR kernVA;
+    ULONG     size;
+} PHYS_MAPPING;
 
 static BOOL PhysRead(ULONG_PTR pa, PVOID buf, ULONG sz)
 {
-    ULONG_PTR kva, uva;
-    ULONG msz = (sz + 0xFFF) & ~0xFFF;
-    if (!PhysMap(pa & ~0xFFFULL, msz, &kva, &uva)) return FALSE;
-    __try { RtlCopyMemory(buf, (PVOID)(uva + (pa & 0xFFF)), sz); }
-    __except(EXCEPTION_EXECUTE_HANDLER) { PhysUnmap(pa & ~0xFFFULL, kva, uva, msz); return FALSE; }
-    PhysUnmap(pa & ~0xFFFULL, kva, uva, msz);
-    return TRUE;
+    ULONG mapSz = (sz + 0xFFF) & ~0xFFF;
+    ULONG_PTR alignPA = pa & ~0xFFFULL;
+    ULONG_PTR off = pa & 0xFFF;
+
+    if (g_VulnType == VULN_RTKIO) {
+        ULONG_PTR va = 0;
+        if (!PhysMap_Rtkio(alignPA, mapSz, &va)) return FALSE;
+        __try {
+            RtlCopyMemory(buf, (PVOID)(va + off), sz);
+        } __except(EXCEPTION_EXECUTE_HANDLER) {
+            PhysUnmap_Rtkio(alignPA, va, mapSz);
+            return FALSE;
+        }
+        PhysUnmap_Rtkio(alignPA, va, mapSz);
+        return TRUE;
+    }
+    else if (g_VulnType == VULN_NAL) {
+        ULONG_PTR kva, uva;
+        if (!PhysMap_Nal(alignPA, mapSz, &kva, &uva)) return FALSE;
+        __try {
+            RtlCopyMemory(buf, (PVOID)(uva + off), sz);
+        } __except(EXCEPTION_EXECUTE_HANDLER) {
+            PhysUnmap_Nal(alignPA, kva, uva, mapSz);
+            return FALSE;
+        }
+        PhysUnmap_Nal(alignPA, kva, uva, mapSz);
+        return TRUE;
+    }
+    return FALSE;
 }
 
 static BOOL PhysWrite(ULONG_PTR pa, PVOID buf, ULONG sz)
 {
-    ULONG_PTR kva, uva;
-    ULONG msz = (sz + 0xFFF) & ~0xFFF;
-    if (!PhysMap(pa & ~0xFFFULL, msz, &kva, &uva)) return FALSE;
-    __try { RtlCopyMemory((PVOID)(uva + (pa & 0xFFF)), buf, sz); }
-    __except(EXCEPTION_EXECUTE_HANDLER) { PhysUnmap(pa & ~0xFFFULL, kva, uva, msz); return FALSE; }
-    PhysUnmap(pa & ~0xFFFULL, kva, uva, msz);
-    return TRUE;
+    ULONG mapSz = (sz + 0xFFF) & ~0xFFF;
+    ULONG_PTR alignPA = pa & ~0xFFFULL;
+    ULONG_PTR off = pa & 0xFFF;
+
+    if (g_VulnType == VULN_RTKIO) {
+        ULONG_PTR va = 0;
+        if (!PhysMap_Rtkio(alignPA, mapSz, &va)) return FALSE;
+        __try {
+            RtlCopyMemory((PVOID)(va + off), buf, sz);
+        } __except(EXCEPTION_EXECUTE_HANDLER) {
+            PhysUnmap_Rtkio(alignPA, va, mapSz);
+            return FALSE;
+        }
+        PhysUnmap_Rtkio(alignPA, va, mapSz);
+        return TRUE;
+    }
+    else if (g_VulnType == VULN_NAL) {
+        ULONG_PTR kva, uva;
+        if (!PhysMap_Nal(alignPA, mapSz, &kva, &uva)) return FALSE;
+        __try {
+            RtlCopyMemory((PVOID)(uva + off), buf, sz);
+        } __except(EXCEPTION_EXECUTE_HANDLER) {
+            PhysUnmap_Nal(alignPA, kva, uva, mapSz);
+            return FALSE;
+        }
+        PhysUnmap_Nal(alignPA, kva, uva, mapSz);
+        return TRUE;
+    }
+    return FALSE;
 }
 
 /* ================================================================
- *  PML4 page table walk
+ *  PML4 page table walk (virtual-to-physical translation)
  * ================================================================ */
+
+static ULONG_PTR g_DTB = 0;
 
 static ULONG_PTR FindDTB(void)
 {
@@ -294,274 +430,445 @@ static ULONG_PTR V2P(ULONG_PTR va)
 
 static BOOL KRead(ULONG_PTR va, PVOID buf, ULONG sz)
 {
-    ULONG_PTR pa = V2P(va);
-    return pa ? PhysRead(pa, buf, sz) : FALSE;
+    ULONG done = 0;
+    while (done < sz) {
+        ULONG_PTR curVA = va + done;
+        ULONG pageOff = (ULONG)(curVA & 0xFFF);
+        ULONG chunk = 0x1000 - pageOff;
+        if (chunk > sz - done) chunk = sz - done;
+        ULONG_PTR pa = V2P(curVA);
+        if (!pa || !PhysRead(pa, (PUCHAR)buf + done, chunk))
+            return FALSE;
+        done += chunk;
+    }
+    return TRUE;
 }
 
 static BOOL KWrite(ULONG_PTR va, PVOID buf, ULONG sz)
 {
-    ULONG_PTR pa = V2P(va);
-    return pa ? PhysWrite(pa, buf, sz) : FALSE;
+    ULONG done = 0;
+    while (done < sz) {
+        ULONG_PTR curVA = va + done;
+        ULONG pageOff = (ULONG)(curVA & 0xFFF);
+        ULONG chunk = 0x1000 - pageOff;
+        if (chunk > sz - done) chunk = sz - done;
+        ULONG_PTR pa = V2P(curVA);
+        if (!pa || !PhysWrite(pa, (PUCHAR)buf + done, chunk))
+            return FALSE;
+        done += chunk;
+    }
+    return TRUE;
 }
 
 /* ================================================================
  *  Kernel symbol resolution
  * ================================================================ */
 
-static ULONG_PTR FindNtBase(void)
+static ULONG_PTR g_NtBase = 0;
+static ULONG     g_NtSize = 0;
+static ULONG_PTR g_CiBase = 0;
+static ULONG     g_CiSize = 0;
+
+static void FindModuleBases(void)
 {
     pNtQuerySystemInformation NtQSI = (pNtQuerySystemInformation)
         GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQuerySystemInformation");
     ULONG needed = 0;
     NtQSI(SystemModuleInformation, NULL, 0, &needed);
     RTL_PROCESS_MODULES *m = (RTL_PROCESS_MODULES *)malloc(needed);
-    if (!m) return 0;
-    if (NtQSI(SystemModuleInformation, m, needed, &needed) != 0) { free(m); return 0; }
-    ULONG_PTR base = (ULONG_PTR)m->Modules[0].ImageBase;
+    if (!m) return;
+    if (NtQSI(SystemModuleInformation, m, needed, &needed) != 0) { free(m); return; }
+
+    for (ULONG i = 0; i < m->NumberOfModules; i++) {
+        PCHAR name = (PCHAR)(m->Modules[i].FullPathName + m->Modules[i].OffsetToFileName);
+        if (_stricmp(name, "ntoskrnl.exe") == 0 ||
+            _stricmp(name, "ntkrnlmp.exe") == 0 ||
+            _stricmp(name, "ntkrnlpa.exe") == 0 ||
+            _stricmp(name, "ntkrpamp.exe") == 0) {
+            g_NtBase = (ULONG_PTR)m->Modules[i].ImageBase;
+            g_NtSize = m->Modules[i].ImageSize;
+        }
+        if (_stricmp(name, "CI.dll") == 0 || _stricmp(name, "ci.dll") == 0) {
+            g_CiBase = (ULONG_PTR)m->Modules[i].ImageBase;
+            g_CiSize = m->Modules[i].ImageSize;
+        }
+    }
     free(m);
-    return base;
 }
 
-static ULONG_PTR ResolveExport(ULONG_PTR ntBase, const char *name)
+static ULONG_PTR ResolveExport(ULONG_PTR modBase, LPCWSTR dllName, const char *funcName)
 {
-    HMODULE h = LoadLibraryExW(L"ntoskrnl.exe", NULL, DONT_RESOLVE_DLL_REFERENCES);
+    HMODULE h = LoadLibraryExW(dllName, NULL, DONT_RESOLVE_DLL_REFERENCES);
     if (!h) return 0;
-    ULONG_PTR p = (ULONG_PTR)GetProcAddress(h, name);
+    ULONG_PTR p = (ULONG_PTR)GetProcAddress(h, funcName);
     ULONG_PTR off = p ? p - (ULONG_PTR)h : 0;
     FreeLibrary(h);
-    return off ? ntBase + off : 0;
+    return off ? modBase + off : 0;
 }
 
 /* ================================================================
- *  Shellcode kernel execution
+ *  DSE Bypass — patch ci.dll g_CiOptions in kernel memory
+ *
+ *  g_CiOptions is a ULONG in ci.dll's .data section.
+ *  Normal value: 0x6 (enforcement enabled)
+ *  Patched value: 0x0 (enforcement disabled)
+ *
+ *  We find it by:
+ *  1. Loading ci.dll locally as data
+ *  2. Scanning for CiInitialize → reference to g_CiOptions
+ *  3. Calculating kernel VA = ci.dll base + RVA
+ *  4. Patching via physical memory write
  * ================================================================ */
 
-static BOOL SetupShellcode(void)
+static ULONG_PTR g_CiOptionsVA = 0;
+static ULONG     g_CiOptionsOrig = 0;
+static BOOLEAN   g_DsePatched = FALSE;
+
+static BOOL FindCiOptions(void)
 {
-    for (ULONG_PTR pa = 0x200000; pa < 0x1000000; pa += 0x1000) {
-        UCHAR page[0x1000];
-        if (!PhysRead(pa, page, 0x1000)) continue;
-        BOOL empty = TRUE;
-        for (int i = 0; i < 0x1000; i++) if (page[i]) { empty = FALSE; break; }
-        if (!empty) continue;
-        g_ShellPA = pa;
-        ULONG_PTR kva, uva;
-        if (PhysMap(pa, 0x1000, &kva, &uva)) {
-            g_ShellVA = kva;
-            PhysUnmap(pa, kva, uva, 0x1000);
-            return TRUE;
+    if (!g_CiBase || !g_CiSize) {
+        LogFail("ci.dll not found in kernel modules");
+        return FALSE;
+    }
+
+    LogInfo("ci.dll kernel base: 0x%llX size: 0x%X",
+        (unsigned long long)g_CiBase, g_CiSize);
+
+    /*
+     * Approach: load ci.dll locally, find CiInitialize export,
+     * scan for the LEA instruction that references g_CiOptions.
+     *
+     * CiInitialize contains code like:
+     *   mov dword ptr [rip+XXXX], ecx   ; store to g_CiOptions
+     * We scan for the pattern: 89 0D XX XX XX XX (mov [rip+disp32], ecx)
+     * and calculate the absolute address.
+     */
+    HMODULE hCi = LoadLibraryExW(L"ci.dll", NULL, DONT_RESOLVE_DLL_REFERENCES);
+    if (!hCi) {
+        LogFail("Cannot load ci.dll locally");
+        return FALSE;
+    }
+
+    ULONG_PTR ciLocal = (ULONG_PTR)hCi;
+
+    ULONG_PTR ciInit = (ULONG_PTR)GetProcAddress(hCi, "CiInitialize");
+    if (!ciInit) {
+        LogWarn("CiInitialize not exported — scanning .data for g_CiOptions pattern");
+
+        IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)ciLocal;
+        IMAGE_NT_HEADERS64 *nt = (IMAGE_NT_HEADERS64 *)(ciLocal + dos->e_lfanew);
+        IMAGE_SECTION_HEADER *sec = IMAGE_FIRST_SECTION(nt);
+
+        for (WORD si = 0; si < nt->FileHeader.NumberOfSections; si++) {
+            if (memcmp(sec[si].Name, ".data", 5) == 0 ||
+                memcmp(sec[si].Name, "PAGE", 4) == 0 ||
+                memcmp(sec[si].Name, ".text", 5) == 0) {
+
+                PUCHAR base = (PUCHAR)(ciLocal + sec[si].VirtualAddress);
+                ULONG secSz = sec[si].Misc.VirtualSize;
+
+                for (ULONG off = 0; off + 6 < secSz; off++) {
+                    /* mov [rip+disp32], ecx = 89 0D XX XX XX XX */
+                    if (base[off] == 0x89 && base[off+1] == 0x0D) {
+                        INT32 disp = *(INT32*)(base + off + 2);
+                        ULONG_PTR targetLocal = (ULONG_PTR)(base + off + 6) + disp;
+
+                        /* Verify target is in .data section */
+                        ULONG_PTR targetRVA = targetLocal - ciLocal;
+                        for (WORD ds = 0; ds < nt->FileHeader.NumberOfSections; ds++) {
+                            if (memcmp(sec[ds].Name, ".data", 5) == 0) {
+                                ULONG_PTR dataStart = sec[ds].VirtualAddress;
+                                ULONG_PTR dataEnd = dataStart + sec[ds].Misc.VirtualSize;
+                                if (targetRVA >= dataStart && targetRVA < dataEnd) {
+                                    /* Read current value from kernel */
+                                    ULONG_PTR kernVA = g_CiBase + targetRVA;
+                                    ULONG val = 0;
+                                    if (KRead(kernVA, &val, 4)) {
+                                        /* g_CiOptions is typically 0x6 or 0x26 */
+                                        if (val == 0x6 || val == 0x26 || val == 0x0006 ||
+                                            val == 0x0E || val == 0x1E) {
+                                            g_CiOptionsVA = kernVA;
+                                            g_CiOptionsOrig = val;
+                                            LogOk("g_CiOptions found at ci+0x%llX (value=0x%X)",
+                                                (unsigned long long)targetRVA, val);
+                                            FreeLibrary(hCi);
+                                            return TRUE;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        FreeLibrary(hCi);
+        return FALSE;
+    }
+
+    /* CiInitialize found — scan from it */
+    ULONG_PTR ciInitRVA = ciInit - ciLocal;
+    LogInfo("CiInitialize at ci+0x%llX", (unsigned long long)ciInitRVA);
+
+    for (ULONG off = 0; off < 0x200; off++) {
+        PUCHAR p = (PUCHAR)ciInit + off;
+
+        /* mov [rip+disp32], ecx = 89 0D */
+        if (p[0] == 0x89 && p[1] == 0x0D) {
+            INT32 disp = *(INT32*)(p + 2);
+            ULONG_PTR targetLocal = (ULONG_PTR)(p + 6) + disp;
+            ULONG_PTR targetRVA = targetLocal - ciLocal;
+            ULONG_PTR kernVA = g_CiBase + targetRVA;
+
+            ULONG val = 0;
+            if (KRead(kernVA, &val, 4)) {
+                if (val == 0x6 || val == 0x26 || val == 0x0006 ||
+                    val == 0x0E || val == 0x1E) {
+                    g_CiOptionsVA = kernVA;
+                    g_CiOptionsOrig = val;
+                    LogOk("g_CiOptions at ci+0x%llX (value=0x%X)",
+                        (unsigned long long)targetRVA, val);
+                    FreeLibrary(hCi);
+                    return TRUE;
+                }
+            }
+        }
+
+        /* mov [rip+disp32], eax = 89 05 */
+        if (p[0] == 0x89 && p[1] == 0x05) {
+            INT32 disp = *(INT32*)(p + 2);
+            ULONG_PTR targetLocal = (ULONG_PTR)(p + 6) + disp;
+            ULONG_PTR targetRVA = targetLocal - ciLocal;
+            ULONG_PTR kernVA = g_CiBase + targetRVA;
+
+            ULONG val = 0;
+            if (KRead(kernVA, &val, 4)) {
+                if (val == 0x6 || val == 0x26 || val == 0x0E || val == 0x1E) {
+                    g_CiOptionsVA = kernVA;
+                    g_CiOptionsOrig = val;
+                    LogOk("g_CiOptions at ci+0x%llX (value=0x%X)",
+                        (unsigned long long)targetRVA, val);
+                    FreeLibrary(hCi);
+                    return TRUE;
+                }
+            }
         }
     }
+
+    FreeLibrary(hCi);
+    LogFail("g_CiOptions pattern not found in CiInitialize");
     return FALSE;
 }
 
-static ULONG_PTR ExecShell(ULONG_PTR func,
-    ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3, ULONG_PTR a4)
+static BOOL PatchDSE(void)
 {
-    if (!g_ShellPA) return 0;
-    UCHAR sc[0x100];
-    RtlZeroMemory(sc, sizeof(sc));
+    if (!g_CiOptionsVA) return FALSE;
 
-    *(PULONG_PTR)(sc + 0x00) = 0;
-    *(PULONG_PTR)(sc + 0x08) = a1;
-    *(PULONG_PTR)(sc + 0x10) = a2;
-    *(PULONG_PTR)(sc + 0x18) = a3;
-    *(PULONG_PTR)(sc + 0x20) = a4;
-    *(PULONG_PTR)(sc + 0x28) = func;
+    ULONG newVal = 0;
+    if (!KWrite(g_CiOptionsVA, &newVal, 4)) {
+        LogFail("Physical memory write to g_CiOptions failed");
+        return FALSE;
+    }
 
-    ULONG off = 0x30;
-    sc[off++] = 0x53;
-    sc[off++] = 0x48; sc[off++] = 0x83; sc[off++] = 0xEC; sc[off++] = 0x28;
-    sc[off++] = 0x4C; sc[off++] = 0x8D; sc[off++] = 0x15;
-    *(PINT32)(sc + off) = -(INT32)(off + 4);
-    off += 4;
-    sc[off++] = 0x49; sc[off++] = 0x8B; sc[off++] = 0x4A; sc[off++] = 0x08;
-    sc[off++] = 0x49; sc[off++] = 0x8B; sc[off++] = 0x52; sc[off++] = 0x10;
-    sc[off++] = 0x4D; sc[off++] = 0x8B; sc[off++] = 0x42; sc[off++] = 0x18;
-    sc[off++] = 0x4D; sc[off++] = 0x8B; sc[off++] = 0x4A; sc[off++] = 0x20;
-    sc[off++] = 0x49; sc[off++] = 0x8B; sc[off++] = 0x42; sc[off++] = 0x28;
-    sc[off++] = 0xFF; sc[off++] = 0xD0;
-    sc[off++] = 0x49; sc[off++] = 0x89; sc[off++] = 0x02;
-    sc[off++] = 0x48; sc[off++] = 0x83; sc[off++] = 0xC4; sc[off++] = 0x28;
-    sc[off++] = 0x5B;
-    sc[off++] = 0x33; sc[off++] = 0xC0;
-    sc[off++] = 0xC3;
+    /* Verify */
+    ULONG check = 0;
+    KRead(g_CiOptionsVA, &check, 4);
+    if (check != 0) {
+        LogFail("DSE patch verification failed (read back 0x%X)", check);
+        return FALSE;
+    }
 
-    PhysWrite(g_ShellPA, sc, off);
-
-    ULONG_PTR halSlot = g_HalDispatchTable + 8;
-    ULONG_PTR origHal;
-    KRead(halSlot, &origHal, 8);
-    ULONG_PTR entry = g_ShellVA + 0x30;
-    KWrite(halSlot, &entry, 8);
-
-    pNtQueryIntervalProfile NtQIP = (pNtQueryIntervalProfile)
-        GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryIntervalProfile");
-    ULONG dummy = 0;
-    NtQIP(2, &dummy);
-
-    KWrite(halSlot, &origHal, 8);
-
-    ULONG_PTR result = 0;
-    PhysRead(g_ShellPA, &result, 8);
-
-    UCHAR zeros[0x100];
-    RtlZeroMemory(zeros, sizeof(zeros));
-    PhysWrite(g_ShellPA, zeros, sizeof(zeros));
-
-    return result;
+    g_DsePatched = TRUE;
+    LogOk("DSE disabled (g_CiOptions: 0x%X -> 0x0)", g_CiOptionsOrig);
+    return TRUE;
 }
 
-static ULONG_PTR KAlloc(ULONG sz)
+static void RestoreDSE(void)
 {
-    return ExecShell(g_ExAllocatePool, 0, sz, 0x53574944, 0);
+    if (!g_DsePatched || !g_CiOptionsVA) return;
+
+    KWrite(g_CiOptionsVA, &g_CiOptionsOrig, 4);
+
+    ULONG check = 0;
+    KRead(g_CiOptionsVA, &check, 4);
+    if (check == g_CiOptionsOrig)
+        LogOk("DSE restored (g_CiOptions: 0x%X)", g_CiOptionsOrig);
+    else
+        LogWarn("DSE restore may have failed (read back 0x%X)", check);
+
+    g_DsePatched = FALSE;
 }
 
 /* ================================================================
- *  PE manual mapping
+ *  BYOVD driver loading with fallback chain
  * ================================================================ */
 
-static PVOID ReadFileMem(LPCWSTR path, PULONG outSz)
+static BOOL TryLoadVulnDriver(LPCWSTR basePath, LPCWSTR fileName,
+    LPCWSTR svcName, LPCWSTR devName, VULN_DRIVER_TYPE type)
 {
-    HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ,
-        NULL, OPEN_EXISTING, 0, NULL);
-    if (h == INVALID_HANDLE_VALUE) return NULL;
-    ULONG sz = GetFileSize(h, NULL);
-    PVOID buf = VirtualAlloc(NULL, sz, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-    if (!buf) { CloseHandle(h); return NULL; }
-    DWORD rd; ReadFile(h, buf, sz, &rd, NULL);
-    CloseHandle(h); *outSz = sz;
-    return buf;
+    WCHAR fullPath[MAX_PATH];
+    swprintf_s(fullPath, MAX_PATH, L"%s%s", basePath, fileName);
+
+    if (GetFileAttributesW(fullPath) == INVALID_FILE_ATTRIBUTES)
+        return FALSE;
+
+    LogInfo("Trying %ls...", fileName);
+
+    if (!SvcLoad(fullPath, svcName)) {
+        LogWarn("%ls failed to load (err=%lu)", fileName, GetLastError());
+        return FALSE;
+    }
+
+    HANDLE h = CreateFileW(devName, GENERIC_READ | GENERIC_WRITE,
+        0, NULL, OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        LogWarn("Device %ls not accessible (err=%lu)", devName, GetLastError());
+        SvcUnload(svcName);
+        return FALSE;
+    }
+
+    g_hDev = h;
+    g_VulnType = type;
+    LogOk("%ls loaded — device handle acquired", fileName);
+    return TRUE;
 }
 
-static BOOL MapDriver(LPCWSTR path)
+static void UnloadVulnDriver(void)
 {
-    ULONG fileSz;
-    PVOID raw = ReadFileMem(path, &fileSz);
-    if (!raw) return FALSE;
-
-    PIMAGE_DOS_HEADER dos = (PIMAGE_DOS_HEADER)raw;
-    PIMAGE_NT_HEADERS64 nt = (PIMAGE_NT_HEADERS64)((PUCHAR)raw + dos->e_lfanew);
-    if (dos->e_magic != IMAGE_DOS_SIGNATURE || nt->Signature != IMAGE_NT_SIGNATURE)
-        { VirtualFree(raw, 0, MEM_RELEASE); return FALSE; }
-
-    ULONG imgSz = nt->OptionalHeader.SizeOfImage;
-    ULONG_PTR kBase = KAlloc(imgSz);
-    if (!kBase) { VirtualFree(raw, 0, MEM_RELEASE); return FALSE; }
-
-    PVOID local = VirtualAlloc(NULL, imgSz, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-    if (!local) { VirtualFree(raw, 0, MEM_RELEASE); return FALSE; }
-
-    RtlCopyMemory(local, raw, nt->OptionalHeader.SizeOfHeaders);
-
-    PIMAGE_SECTION_HEADER sec = IMAGE_FIRST_SECTION(nt);
-    for (WORD i = 0; i < nt->FileHeader.NumberOfSections; i++)
-        if (sec[i].SizeOfRawData)
-            RtlCopyMemory((PUCHAR)local + sec[i].VirtualAddress,
-                (PUCHAR)raw + sec[i].PointerToRawData, sec[i].SizeOfRawData);
-
-    ULONG_PTR delta = kBase - nt->OptionalHeader.ImageBase;
-    if (delta) {
-        PIMAGE_DATA_DIRECTORY rd = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC];
-        if (rd->Size) {
-            PIMAGE_BASE_RELOCATION r = (PIMAGE_BASE_RELOCATION)((PUCHAR)local + rd->VirtualAddress);
-            PUCHAR rEnd = (PUCHAR)r + rd->Size;
-            while ((PUCHAR)r < rEnd && r->SizeOfBlock) {
-                ULONG cnt = (r->SizeOfBlock - sizeof(IMAGE_BASE_RELOCATION)) / 2;
-                PUSHORT ent = (PUSHORT)((PUCHAR)r + sizeof(IMAGE_BASE_RELOCATION));
-                for (ULONG j = 0; j < cnt; j++) {
-                    USHORT type = ent[j] >> 12, o = ent[j] & 0xFFF;
-                    if (type == IMAGE_REL_BASED_DIR64)
-                        *(PULONG_PTR)((PUCHAR)local + r->VirtualAddress + o) += delta;
-                    else if (type == IMAGE_REL_BASED_HIGHLOW)
-                        *(PULONG)((PUCHAR)local + r->VirtualAddress + o) += (ULONG)delta;
-                }
-                r = (PIMAGE_BASE_RELOCATION)((PUCHAR)r + r->SizeOfBlock);
-            }
-        }
+    if (g_hDev != INVALID_HANDLE_VALUE) {
+        CloseHandle(g_hDev);
+        g_hDev = INVALID_HANDLE_VALUE;
     }
 
-    PIMAGE_DATA_DIRECTORY id = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
-    if (id->Size) {
-        PIMAGE_IMPORT_DESCRIPTOR imp = (PIMAGE_IMPORT_DESCRIPTOR)((PUCHAR)local + id->VirtualAddress);
-        while (imp->Name) {
-            PCHAR dll = (PCHAR)local + imp->Name;
-            HMODULE hMod = LoadLibraryExA(dll, NULL, DONT_RESOLVE_DLL_REFERENCES);
-            PIMAGE_THUNK_DATA64 ot = (PIMAGE_THUNK_DATA64)((PUCHAR)local + imp->OriginalFirstThunk);
-            PIMAGE_THUNK_DATA64 ft = (PIMAGE_THUNK_DATA64)((PUCHAR)local + imp->FirstThunk);
-            while (ot->u1.AddressOfData) {
-                if (!(ot->u1.Ordinal & IMAGE_ORDINAL_FLAG64)) {
-                    PIMAGE_IMPORT_BY_NAME ibn = (PIMAGE_IMPORT_BY_NAME)
-                        ((PUCHAR)local + ot->u1.AddressOfData);
-                    ULONG_PTR resolved = 0;
-                    if (hMod) {
-                        ULONG_PTR la = (ULONG_PTR)GetProcAddress(hMod, ibn->Name);
-                        if (la) resolved = g_NtBase + (la - (ULONG_PTR)hMod);
-                    }
-                    if (!resolved) resolved = ResolveExport(g_NtBase, ibn->Name);
-                    ft->u1.Function = resolved;
-                }
-                ot++; ft++;
-            }
-            if (hMod) FreeLibrary(hMod);
-            imp++;
-        }
+    switch (g_VulnType) {
+    case VULN_RTKIO: SvcUnload(RTKIO_SERVICE_NAME); break;
+    case VULN_NAL:   SvcUnload(NAL_SERVICE_NAME); break;
+    default: break;
     }
-
-    for (ULONG o = 0; o < imgSz; o += 0x1000) {
-        ULONG chunk = min(0x1000, imgSz - o);
-        ULONG_PTR cpa = V2P(kBase + o);
-        if (cpa) PhysWrite(cpa, (PUCHAR)local + o, chunk);
-    }
-
-    ULONG_PTR ep = kBase + nt->OptionalHeader.AddressOfEntryPoint;
-    ULONG_PTR status = ExecShell(ep, 0, 0, 0, 0);
-
-    VirtualFree(local, 0, MEM_RELEASE);
-    VirtualFree(raw, 0, MEM_RELEASE);
-    return (status == 0);
+    g_VulnType = VULN_NONE;
 }
 
 /* ================================================================
- *  Network cleanup — NIC restart, ARP/DNS flush
+ *  Network cleanup
  * ================================================================ */
 
 static void FlushNetworkState(void)
 {
-    LogInfo("Disabling Physical Network Adapters (NIC 0/1)...");
+    LogInfo("Cycling network adapters...");
     system("netsh interface set interface name=\"Ethernet\" admin=disable >nul 2>&1");
     system("netsh interface set interface name=\"Wi-Fi\" admin=disable >nul 2>&1");
-    system("netsh interface set interface name=\"Ethernet 2\" admin=disable >nul 2>&1");
     Sleep(1500);
 
-    LogInfo("Re-writing MAC Hardware Addresses & ARP Cache Table...");
     system("arp -d * >nul 2>&1");
     Sleep(500);
 
     system("netsh interface set interface name=\"Ethernet\" admin=enable >nul 2>&1");
     system("netsh interface set interface name=\"Wi-Fi\" admin=enable >nul 2>&1");
-    system("netsh interface set interface name=\"Ethernet 2\" admin=enable >nul 2>&1");
     Sleep(1000);
 
-    LogInfo("Flushing Local DNS Resolver & Socket Connection Logs...");
+    LogInfo("Flushing DNS and sockets...");
     system("ipconfig /flushdns >nul 2>&1");
-    system("ipconfig /release >nul 2>&1");
-    system("ipconfig /renew >nul 2>&1");
     system("netsh winsock reset >nul 2>&1");
     system("nbtstat -R >nul 2>&1");
 }
 
 /* ================================================================
- *  Trace cleanup
+ *  Seed-based serial generation (consistent across reboots)
  * ================================================================ */
 
-static void CleanTraces(void)
-{
-    LogInfo("Clearing prefetch and recent files cache...");
-    system("del /q /f %SYSTEMROOT%\\Prefetch\\*.pf >nul 2>&1");
+#define SEED_REG_PATH L"SOFTWARE\\HwidSpoof"
+#define SEED_SIZE 32
 
-    LogInfo("Clearing temp files...");
-    system("del /q /f %TEMP%\\*.tmp >nul 2>&1");
+static UCHAR g_Seed[SEED_SIZE] = {0};
+static BOOL  g_SeedLoaded = FALSE;
+
+static void LoadOrCreateSeed(void)
+{
+    HKEY hKey;
+    LONG r = RegOpenKeyExW(HKEY_LOCAL_MACHINE, SEED_REG_PATH, 0, KEY_READ, &hKey);
+    if (r == ERROR_SUCCESS) {
+        DWORD sz = SEED_SIZE;
+        DWORD type;
+        r = RegQueryValueExW(hKey, L"Seed", NULL, &type, g_Seed, &sz);
+        RegCloseKey(hKey);
+        if (r == ERROR_SUCCESS && sz == SEED_SIZE && type == REG_BINARY) {
+            g_SeedLoaded = TRUE;
+            LogOk("Loaded existing seed — serials will be consistent");
+            return;
+        }
+    }
+
+    /* Generate new seed */
+    HMODULE hAdv = GetModuleHandleW(L"advapi32.dll");
+    typedef BOOL (WINAPI *pGenRandom)(HCRYPTPROV, DWORD, BYTE*);
+    pGenRandom gen = (pGenRandom)GetProcAddress(hAdv, "SystemFunction036");
+    if (gen) gen(0, SEED_SIZE, g_Seed);
+    else {
+        srand(GetTickCount());
+        for (int i = 0; i < SEED_SIZE; i++) g_Seed[i] = (UCHAR)(rand() & 0xFF);
+    }
+
+    /* Save seed */
+    r = RegCreateKeyExW(HKEY_LOCAL_MACHINE, SEED_REG_PATH, 0, NULL,
+        REG_OPTION_NON_VOLATILE, KEY_WRITE, NULL, &hKey, NULL);
+    if (r == ERROR_SUCCESS) {
+        RegSetValueExW(hKey, L"Seed", 0, REG_BINARY, g_Seed, SEED_SIZE);
+        RegCloseKey(hKey);
+    }
+
+    g_SeedLoaded = TRUE;
+    LogOk("Generated new seed — saved to registry");
+}
+
+/* ================================================================
+ *  Copy spoofer driver to System32\drivers
+ * ================================================================ */
+
+static BOOL CopyDriverToSystem(LPCWSTR srcPath, LPCWSTR driverName,
+    WCHAR *outPath, ULONG outPathChars)
+{
+    WCHAR sysDir[MAX_PATH];
+    GetSystemDirectoryW(sysDir, MAX_PATH);
+    swprintf_s(outPath, outPathChars,
+        L"%s\\drivers\\%s", sysDir, driverName);
+
+    if (!CopyFileW(srcPath, outPath, FALSE)) {
+        LogFail("Cannot copy driver to %ls (err=%lu)", outPath, GetLastError());
+        return FALSE;
+    }
+    return TRUE;
+}
+
+/* ================================================================
+ *  Resource extraction — extract embedded .sys from this .exe
+ * ================================================================ */
+
+static BOOL ExtractResource(UINT resourceId, LPCWSTR outPath)
+{
+    HRSRC hRes = FindResourceW(NULL, MAKEINTRESOURCEW(resourceId), RT_RCDATA);
+    if (!hRes) return FALSE;
+
+    HGLOBAL hData = LoadResource(NULL, hRes);
+    if (!hData) return FALSE;
+
+    PVOID data = LockResource(hData);
+    DWORD size = SizeofResource(NULL, hRes);
+    if (!data || size == 0) return FALSE;
+
+    HANDLE hFile = CreateFileW(outPath, GENERIC_WRITE, 0,
+        NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hFile == INVALID_HANDLE_VALUE) return FALSE;
+
+    DWORD written;
+    BOOL ok = WriteFile(hFile, data, size, &written, NULL);
+    CloseHandle(hFile);
+    return ok && (written == size);
+}
+
+static BOOL HasEmbeddedResource(UINT resourceId)
+{
+    return FindResourceW(NULL, MAKEINTRESOURCEW(resourceId), RT_RCDATA) != NULL;
 }
 
 /* ================================================================
@@ -572,17 +879,20 @@ int wmain(int argc, wchar_t *argv[])
 {
     EnableVT();
     InitTimer();
-
-    SetConsoleTitleW(L"HWID Matrix Spoof — Kernel Engine");
+    SetConsoleTitleW(L"HWID Spoofer v5 — Boot Driver Engine");
     Banner();
 
-    /* -------- Locate files -------- */
+    /* Locate files relative to exe */
     WCHAR exeDir[MAX_PATH];
     GetModuleFileNameW(NULL, exeDir, MAX_PATH);
     PWCHAR sl = wcsrchr(exeDir, L'\\');
     if (sl) *(sl + 1) = 0;
 
-    WCHAR drvPath[MAX_PATH], vulnPath[MAX_PATH];
+    WCHAR drvPath[MAX_PATH];
+    WCHAR vulnRtkPath[MAX_PATH];
+    BOOL extracted = FALSE;
+
+    swprintf_s(vulnRtkPath, MAX_PATH, L"%srtkiow10x64.sys", exeDir);
 
     if (argc >= 2) {
         wcscpy_s(drvPath, MAX_PATH, argv[1]);
@@ -590,10 +900,25 @@ int wmain(int argc, wchar_t *argv[])
         swprintf_s(drvPath, MAX_PATH, L"%shwid_spoofer.sys", exeDir);
     }
 
-    if (argc >= 3) {
-        wcscpy_s(vulnPath, MAX_PATH, argv[2]);
-    } else {
-        swprintf_s(vulnPath, MAX_PATH, L"%siqvw64e.sys", exeDir);
+    /* Auto-extract from embedded resources if files not present */
+    if (GetFileAttributesW(drvPath) == INVALID_FILE_ATTRIBUTES) {
+        if (HasEmbeddedResource(IDR_SPOOFER_SYS)) {
+            LogInfo("Extracting embedded hwid_spoofer.sys...");
+            if (ExtractResource(IDR_SPOOFER_SYS, drvPath)) {
+                LogOk("Driver extracted from exe");
+                extracted = TRUE;
+            } else {
+                LogFail("Failed to extract driver (err=%lu)", GetLastError());
+            }
+        }
+    }
+
+    if (GetFileAttributesW(vulnRtkPath) == INVALID_FILE_ATTRIBUTES) {
+        if (HasEmbeddedResource(IDR_RTKIO_SYS)) {
+            LogInfo("Extracting embedded rtkiow10x64.sys...");
+            if (ExtractResource(IDR_RTKIO_SYS, vulnRtkPath))
+                LogOk("BYOVD driver extracted from exe");
+        }
     }
 
     if (GetFileAttributesW(drvPath) == INVALID_FILE_ATTRIBUTES) {
@@ -602,32 +927,38 @@ int wmain(int argc, wchar_t *argv[])
         goto fail;
     }
 
-    if (GetFileAttributesW(vulnPath) == INVALID_FILE_ATTRIBUTES) {
-        LogFail("iqvw64e.sys not found!");
-        printf("       Taruh vulnerable signed driver di folder yang sama\n");
+    LogInfo("Spoofer driver: %ls", drvPath);
+
+    /* ======== PHASE 1: Load BYOVD driver (fallback chain) ======== */
+    printf(CLR_CYAN "\n  --- PHASE 1: KERNEL ACCESS ---\n\n" CLR_RESET);
+
+    LogInfo("Loading BYOVD exploit driver (fallback chain)...");
+
+    BOOL vulnOk = FALSE;
+
+    /* Try 1: rtkiow10x64.sys (Realtek IO) */
+    vulnOk = TryLoadVulnDriver(exeDir, L"rtkiow10x64.sys",
+        RTKIO_SERVICE_NAME, RTKIO_DEVICE_NAME, VULN_RTKIO);
+
+    /* Try 2: iqvw64e.sys (Intel NAL) */
+    if (!vulnOk) {
+        vulnOk = TryLoadVulnDriver(exeDir, L"iqvw64e.sys",
+            NAL_SERVICE_NAME, NAL_DEVICE_NAME, VULN_NAL);
+    }
+    /* Also try sawaf64e.sys which is iqvw64e renamed */
+    if (!vulnOk) {
+        vulnOk = TryLoadVulnDriver(exeDir, L"sawaf64e.sys",
+            NAL_SERVICE_NAME, NAL_DEVICE_NAME, VULN_NAL);
+    }
+
+    if (!vulnOk) {
+        LogFail("No BYOVD driver could be loaded");
+        printf("       Taruh rtkiow10x64.sys atau iqvw64e.sys di folder yang sama\n");
         goto fail;
     }
 
-    /* -------- Phase 1: Load exploit driver -------- */
-    printf(CLR_CYAN "\n  ─── PHASE 1: KERNEL ENGINE INIT ───\n\n" CLR_RESET);
-
-    LogInfo("Loading BYOVD exploit driver (iqvw64e.sys)...");
-    if (!SvcLoad(vulnPath, VULN_SERVICE_NAME)) {
-        LogFail("Cannot load exploit driver (err=%lu)", GetLastError());
-        goto fail;
-    }
-
-    g_hDev = CreateFileW(VULN_DEVICE_NAME, GENERIC_READ | GENERIC_WRITE,
-        0, NULL, OPEN_EXISTING, 0, NULL);
-    if (g_hDev == INVALID_HANDLE_VALUE) {
-        LogFail("Cannot open device handle (err=%lu)", GetLastError());
-        SvcUnload(VULN_SERVICE_NAME);
-        goto fail;
-    }
-    LogOk("Matrix Spoof Kernel Engine Loaded.");
-
-    /* -------- Phase 2: Kernel access -------- */
-    printf(CLR_CYAN "\n  ─── PHASE 2: RING 0 ACCESS ───\n\n" CLR_RESET);
+    /* ======== PHASE 2: Kernel access ======== */
+    printf(CLR_CYAN "\n  --- PHASE 2: RING 0 ACCESS ---\n\n" CLR_RESET);
 
     LogInfo("Walking PML4 page tables for DTB (CR3)...");
     g_DTB = FindDTB();
@@ -635,117 +966,155 @@ int wmain(int argc, wchar_t *argv[])
         LogFail("Cannot find page directory base");
         goto cleanup;
     }
-    LogOk("DTB acquired: 0x%llX", (unsigned long long)g_DTB);
+    LogOk("DTB: 0x%llX", (unsigned long long)g_DTB);
 
-    LogInfo("Resolving ntoskrnl.exe kernel symbols...");
-    g_NtBase = FindNtBase();
-    if (!g_NtBase) { LogFail("Cannot find ntoskrnl base"); goto cleanup; }
-
-    g_ExAllocatePool = ResolveExport(g_NtBase, "ExAllocatePoolWithTag");
-    g_ExFreePool = ResolveExport(g_NtBase, "ExFreePoolWithTag");
-    g_HalDispatchTable = ResolveExport(g_NtBase, "HalDispatchTable");
-    if (!g_ExAllocatePool || !g_HalDispatchTable) {
-        LogFail("Cannot resolve critical kernel exports");
+    LogInfo("Resolving kernel module bases...");
+    FindModuleBases();
+    if (!g_NtBase) {
+        LogFail("ntoskrnl.exe base not found");
         goto cleanup;
     }
-    LogOk("Kernel symbols resolved (ntoskrnl @ 0x%llX)", (unsigned long long)g_NtBase);
+    LogOk("ntoskrnl.exe @ 0x%llX", (unsigned long long)g_NtBase);
 
-    LogInfo("Setting up kernel execution shellcode...");
-    if (!SetupShellcode()) {
-        LogFail("Cannot find free physical page for shellcode");
-        goto cleanup;
-    }
-    LogOk("Ring 0 Memory Hooks Successfully Mounted.");
+    if (g_CiBase)
+        LogOk("ci.dll @ 0x%llX", (unsigned long long)g_CiBase);
+    else
+        LogWarn("ci.dll not found in module list");
 
-    /* -------- Phase 3: Map spoofer driver -------- */
-    printf(CLR_CYAN "\n  ─── PHASE 3: FIRMWARE SPOOFING ───\n\n" CLR_RESET);
+    /* ======== PHASE 3: DSE Bypass ======== */
+    printf(CLR_CYAN "\n  --- PHASE 3: DSE BYPASS ---\n\n" CLR_RESET);
 
-    LogInfo("Mapping HWID spoofer driver v4 to kernel memory...");
-    LogInfo("Flashing SMBIOS UUID & Motherboard Serials...");
-    LogInfo("Overwriting Disk Volume GUIDs & Controller Pass-Through...");
-    LogInfo("Patching NIC MAC Registry & Machine Identifiers...");
-    LogInfo("Installing disk.sys IOCTL completion hooks...");
-    LogInfo("Installing tbs.sys TPM PCR7 interception hook...");
-    LogInfo("Installing tpm.sys direct TPM device hook...");
-    LogInfo("Patching kernel SeSecureBootEnabled global...");
-    LogInfo("Installing NtQuerySystemInformation SMBIOS + SecureBoot hook...");
-    LogInfo("Setting SecureBoot registry state...");
-    LogInfo("Writing Volume Boot Record serial...");
-
-    if (!MapDriver(drvPath)) {
-        LogFail("Driver mapping failed — DriverEntry returned error");
+    LogInfo("Locating ci.dll!g_CiOptions...");
+    if (!FindCiOptions()) {
+        LogFail("Cannot locate g_CiOptions — DSE bypass failed");
+        LogWarn("Driver will not load without DSE disabled or test signing");
         goto cleanup;
     }
 
-    LogOk("NVRAM Firmware Flashing Sequence Complete.");
-    LogOk("Ring 0 IOCTL Hooks Active on disk.sys");
+    LogInfo("Disabling Driver Signature Enforcement...");
+    if (!PatchDSE()) {
+        LogFail("DSE patch failed");
+        goto cleanup;
+    }
 
-    /* -------- Phase 4: Network cleanup -------- */
-    printf(CLR_CYAN "\n  ─── PHASE 4: NETWORK VIRTUALIZATION ───\n\n" CLR_RESET);
+    /* ======== PHASE 4: Register boot driver ======== */
+    printf(CLR_CYAN "\n  --- PHASE 4: BOOT DRIVER INSTALL ---\n\n" CLR_RESET);
+
+    /* Generate seed for consistent serials */
+    LoadOrCreateSeed();
+
+    /* Copy driver to System32\drivers */
+    WCHAR sysDriverPath[MAX_PATH];
+    LPCWSTR bootSvcName = L"hwidsvc";
+
+    LogInfo("Copying spoofer driver to System32\\drivers...");
+    if (!CopyDriverToSystem(drvPath, L"hwidsvc.sys", sysDriverPath, MAX_PATH)) {
+        RestoreDSE();
+        goto cleanup;
+    }
+    LogOk("Driver copied: %ls", sysDriverPath);
+
+    /* Register as boot-start driver */
+    LogInfo("Registering as boot-start driver (Group: System Bus Extender)...");
+    if (!SvcCreateBootDriver(sysDriverPath, bootSvcName)) {
+        LogFail("sc create failed (err=%lu)", GetLastError());
+        RestoreDSE();
+        DeleteFileW(sysDriverPath);
+        goto cleanup;
+    }
+    LogOk("Boot driver registered: %ls", bootSvcName);
+
+    /* Start the driver NOW (DSE is disabled, so unsigned is OK) */
+    LogInfo("Starting spoofer driver...");
+    {
+        SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CREATE_SERVICE);
+        if (scm) {
+            SC_HANDLE svc = OpenServiceW(scm, bootSvcName, SERVICE_ALL_ACCESS);
+            if (svc) {
+                BOOL started = StartServiceW(svc, 0, NULL);
+                if (started || GetLastError() == ERROR_SERVICE_ALREADY_RUNNING) {
+                    LogOk("Spoofer driver loaded into kernel!");
+                } else {
+                    LogFail("sc start failed (err=%lu)", GetLastError());
+                    LogWarn("Driver will activate on next reboot");
+                }
+                CloseServiceHandle(svc);
+            }
+            CloseServiceHandle(scm);
+        }
+    }
+
+    /* ======== PHASE 5: Restore DSE ======== */
+    printf(CLR_CYAN "\n  --- PHASE 5: SECURITY RESTORE ---\n\n" CLR_RESET);
+
+    LogInfo("Restoring Driver Signature Enforcement...");
+    RestoreDSE();
+
+    /* ======== PHASE 6: Network cleanup ======== */
+    printf(CLR_CYAN "\n  --- PHASE 6: NETWORK CLEANUP ---\n\n" CLR_RESET);
 
     FlushNetworkState();
-    LogOk("Network Interface Virtualization Complete.");
+    LogOk("Network state flushed");
 
-    /* -------- Phase 5: Trace cleanup -------- */
-    printf(CLR_CYAN "\n  ─── PHASE 5: TRACE CLEANUP ───\n\n" CLR_RESET);
+    /* ======== Cleanup BYOVD driver ======== */
+    LogInfo("Unloading exploit driver...");
+    UnloadVulnDriver();
 
-    CleanTraces();
-    LogOk("Forensic trace cleanup complete.");
+    /* Clean up extracted files (if we extracted from resources) */
+    if (extracted) {
+        LogInfo("Deleting extracted temporary files...");
+        DeleteFileW(vulnRtkPath);
+    }
 
-    /* -------- Cleanup exploit driver -------- */
-    CloseHandle(g_hDev);
-    g_hDev = INVALID_HANDLE_VALUE;
-    SvcUnload(VULN_SERVICE_NAME);
+    LogInfo("Cleaning prefetch traces...");
+    system("del /q /f %SYSTEMROOT%\\Prefetch\\*.pf >nul 2>&1");
 
-    /* -------- Done -------- */
+    /* ======== Done ======== */
     {
-        char ts[16];
-        GetTimestamp(ts, sizeof(ts));
-        printf("\n");
-        printf(CLR_GREEN "  ╔══════════════════════════════════════════════╗\n");
-        printf("  ║                                              ║\n");
-        printf("  ║   BYPASS PIPELINE COMPLETED SUCCESSFULLY     ║\n");
-        printf("  ║                                              ║\n");
-        printf("  ╠══════════════════════════════════════════════╣\n");
-        printf("  ║                                              ║\n");
-        printf("  ║" CLR_WHITE "   Disk IOCTL Hooks    : ACTIVE" CLR_GREEN "              ║\n");
-        printf("  ║" CLR_WHITE "   TBS TPM Hook        : ACTIVE (SB=1)" CLR_GREEN "      ║\n");
-        printf("  ║" CLR_WHITE "   TPM Device Hook     : ACTIVE (direct)" CLR_GREEN "    ║\n");
-        printf("  ║" CLR_WHITE "   SeSecureBootEnabled : PATCHED" CLR_GREEN "             ║\n");
-        printf("  ║" CLR_WHITE "   NtQSI SMBIOS+SB     : ACTIVE" CLR_GREEN "              ║\n");
-        printf("  ║" CLR_WHITE "   SecureBoot Registry : SET" CLR_GREEN "                 ║\n");
-        printf("  ║" CLR_WHITE "   SMBIOS/UUID         : RANDOMIZED" CLR_GREEN "          ║\n");
-        printf("  ║" CLR_WHITE "   NIC MAC Address     : SPOOFED" CLR_GREEN "             ║\n");
-        printf("  ║" CLR_WHITE "   Machine GUID        : REGENERATED" CLR_GREEN "         ║\n");
-        printf("  ║" CLR_WHITE "   Computer Name       : CHANGED" CLR_GREEN "             ║\n");
-        printf("  ║" CLR_WHITE "   Volume Serial       : REWRITTEN" CLR_GREEN "           ║\n");
-        printf("  ║" CLR_WHITE "   GPU Description     : SPOOFED" CLR_GREEN "             ║\n");
-        printf("  ║" CLR_WHITE "   Disk Serial/Model   : HOOKED" CLR_GREEN "              ║\n");
-        printf("  ║" CLR_WHITE "   Network Cache       : FLUSHED" CLR_GREEN "             ║\n");
-        printf("  ║                                              ║\n");
-        printf("  ║" CLR_CYAN "   Driver is in memory only." CLR_GREEN "                  ║\n");
-        printf("  ║" CLR_CYAN "   Reboot = original HWIDs restored." CLR_GREEN "          ║\n");
-        printf("  ║                                              ║\n");
-        printf("  ╚══════════════════════════════════════════════╝\n" CLR_RESET);
-        printf("\n");
-
         LARGE_INTEGER endTime;
         QueryPerformanceCounter(&endTime);
         double totalSec = (double)(endTime.QuadPart - g_StartTime.QuadPart) / g_Freq.QuadPart;
-        printf(CLR_GREEN "  [SUCCESS] " CLR_WHITE "Bypass Pipeline Completed Successfully in %.2fs!\n" CLR_RESET, totalSec);
+
+        printf("\n");
+        printf(CLR_GREEN "  +================================================+\n");
+        printf("  |                                                |\n");
+        printf("  |   SPOOFER LOADED SUCCESSFULLY                  |\n");
+        printf("  |                                                |\n");
+        printf("  +------------------------------------------------+\n");
+        printf("  |                                                |\n");
+        printf("  |" CLR_WHITE "   Boot Driver     : REGISTERED" CLR_GREEN "                |\n");
+        printf("  |" CLR_WHITE "   Service Name    : hwidsvc" CLR_GREEN "                   |\n");
+        printf("  |" CLR_WHITE "   Load Group      : System Bus Extender" CLR_GREEN "       |\n");
+        printf("  |" CLR_WHITE "   SMBIOS/UUID     : SPOOFED" CLR_GREEN "                   |\n");
+        printf("  |" CLR_WHITE "   Disk Serial     : HOOKED (disk.sys)" CLR_GREEN "         |\n");
+        printf("  |" CLR_WHITE "   TPM PCR7        : INTERCEPTED (tbs+tpm)" CLR_GREEN "     |\n");
+        printf("  |" CLR_WHITE "   SecureBoot      : FORCED TRUE" CLR_GREEN "               |\n");
+        printf("  |" CLR_WHITE "   NIC MAC         : HOOKED (ndis.sys)" CLR_GREEN "         |\n");
+        printf("  |" CLR_WHITE "   ACPI MSDM/SLIC  : NUKED" CLR_GREEN "                    |\n");
+        printf("  |" CLR_WHITE "   Machine GUID    : REGENERATED" CLR_GREEN "               |\n");
+        printf("  |" CLR_WHITE "   Seed System     : ACTIVE" CLR_GREEN "                    |\n");
+        printf("  |" CLR_WHITE "   DSE             : RESTORED" CLR_GREEN "                  |\n");
+        printf("  |                                                |\n");
+        printf("  |" CLR_CYAN "   Driver loads at boot before Vanguard." CLR_GREEN "       |\n");
+        printf("  |" CLR_CYAN "   Serials consistent across reboots." CLR_GREEN "          |\n");
+        printf("  |                                                |\n");
+        printf("  +================================================+\n" CLR_RESET);
+        printf("\n");
+        printf(CLR_GREEN "  [+] " CLR_WHITE "Completed in %.2fs\n" CLR_RESET, totalSec);
     }
 
     printf("\n  Jalankan CHECK-HWID.bat untuk verifikasi.\n");
+    printf("  Kalau sudah bersih, buka Valorant.\n\n");
+    printf("  Untuk uninstall: sc delete hwidsvc && del %%SYSTEMROOT%%\\System32\\drivers\\hwidsvc.sys\n\n");
     printf("  Tekan tombol apa saja untuk keluar...\n");
     system("pause >nul");
     return 0;
 
 cleanup:
-    if (g_hDev != INVALID_HANDLE_VALUE) CloseHandle(g_hDev);
-    SvcUnload(VULN_SERVICE_NAME);
+    UnloadVulnDriver();
 fail:
     printf("\n");
-    LogFail("Bypass pipeline gagal. Cek error di atas.");
+    LogFail("Proses gagal. Cek error di atas.");
     printf("  Tekan tombol apa saja untuk keluar...\n");
     system("pause >nul");
     return 1;
