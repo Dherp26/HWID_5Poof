@@ -1149,15 +1149,73 @@ static DWORD WINAPI ThreadTpmSpoof(LPVOID lpParam)
     LogInfo(L"TPM Spoof starting...");
     SeedInit();
     if (!LoadSpoofConfig()) { GenerateSpoofConfig(); SaveSpoofConfig(); }
+
+    /* Registry spoof (driverless part) */
     SpoofSmbiosRegistry();
     SpoofBiosRegistry();
     SpoofSecureBootRegistry();
+
+    /* Try installing TPM boot driver if embedded */
+    HRSRC hTest = FindResourceW(g_hInst, MAKEINTRESOURCE(IDR_TPM_SYS), RT_RCDATA);
+    if (hTest) {
+        LogInfo(L"TPM driver embedded — installing boot driver...");
+        WCHAR tmpDir[MAX_PATH];
+        GetTempDriverDir(tmpDir, MAX_PATH);
+        WCHAR tpmPath[MAX_PATH], rtkioPath[MAX_PATH], nalPath[MAX_PATH];
+        swprintf_s(tpmPath, MAX_PATH, L"%shwid_tpm.sys", tmpDir);
+        swprintf_s(rtkioPath, MAX_PATH, L"%srtkiow10x64.sys", tmpDir);
+        swprintf_s(nalPath, MAX_PATH, L"%ssawaf64e.sys", tmpDir);
+
+        BOOL drvOk = ExtractResource(IDR_TPM_SYS, tpmPath);
+        ExtractResource(IDR_RTKIO_SYS, rtkioPath);
+        ExtractResource(IDR_NAL_SYS, nalPath);
+        if (drvOk) {
+            BOOL vulnOk = TryLoadVulnDriver(tmpDir, L"rtkiow10x64.sys",
+                RTKIO_SERVICE_NAME, RTKIO_DEVICE_NAME, VULN_RTKIO);
+            if (!vulnOk) {
+                LogInfo(L"RTKIO gagal, coba NAL...");
+                vulnOk = TryLoadVulnDriver(tmpDir, L"sawaf64e.sys",
+                    NAL_SERVICE_NAME, NAL_DEVICE_NAME, VULN_NAL);
+            }
+            if (vulnOk) {
+                g_DTB = FindDTB();
+                if (g_DTB) {
+                    FindModuleBases();
+                    if (g_NtBase && FindCiOptions() && PatchDSE()) {
+                        LogOk(L"DSE disabled");
+                        WCHAR sysDir[MAX_PATH]; GetSystemDirectoryW(sysDir, MAX_PATH);
+                        WCHAR sysDrvPath[MAX_PATH];
+                        swprintf_s(sysDrvPath, MAX_PATH, L"%s\\drivers\\hwidtpm.sys", sysDir);
+                        CopyFileW(tpmPath, sysDrvPath, FALSE);
+                        SvcCreateBootDriver(sysDrvPath, L"hwidtpm");
+                        SC_HANDLE scm = OpenSCManagerW(NULL,NULL,SC_MANAGER_CREATE_SERVICE);
+                        if (scm) {
+                            SC_HANDLE svc = OpenServiceW(scm,L"hwidtpm",SERVICE_ALL_ACCESS);
+                            if (svc) { StartServiceW(svc,0,NULL); CloseServiceHandle(svc); }
+                            CloseServiceHandle(scm);
+                        }
+                        LogOk(L"TPM boot driver installed: hwidtpm");
+                        RestoreDSE();
+                        LogOk(L"DSE restored");
+                    }
+                }
+                UnloadVulnDriver();
+            } else {
+                LogInfo(L"BYOVD not available — registry-only TPM spoof");
+            }
+        }
+        DeleteFileW(tpmPath);
+        DeleteFileW(rtkioPath);
+        DeleteFileW(nalPath);
+        RemoveDirectoryW(tmpDir);
+    }
+
     STARTUPINFOW si = {sizeof(si)}; PROCESS_INFORMATION pi;
     si.dwFlags = STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
     WCHAR cmd[] = L"cmd /c del /q /f %SYSTEMROOT%\\Prefetch\\*.pf >nul 2>&1";
     CreateProcessW(NULL,cmd,NULL,NULL,FALSE,CREATE_NO_WINDOW,NULL,NULL,&si,&pi);
     WaitForSingleObject(pi.hProcess,5000); CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
-    LogOk(L"TPM Spoof selesai! (permanent, driverless)");
+    LogOk(L"TPM Spoof selesai!");
     g_MoboLocked = TRUE;
     InvalidateRect(g_hWnd, NULL, FALSE);
     return 0;

@@ -4,7 +4,8 @@
 #define IDR_SPOOFER_SYS     101
 #define IDR_RTKIO_SYS       102
 #define IDR_NAL_SYS         103
-#define IDR_AVATAR          104
+#define IDR_TPM_SYS         104
+#define IDR_AVATAR          105
 
 /* Menu / control IDs */
 #define IDC_TAB_SPOOFER     1001
