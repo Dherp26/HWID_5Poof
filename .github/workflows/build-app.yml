@@ -144,13 +144,29 @@ jobs:
           Write-Host "Single-exe built: spoofer.exe ($sz bytes)"
           Write-Host "All drivers embedded inside the exe!"
 
+      - name: Build Cleaner
+        working-directory: App
+        run: |
+          Write-Host "Building cleaner.exe..."
+          & cl.exe /nologo /O2 /W3 /DUNICODE /D_UNICODE `
+            /Fe:cleaner.exe cleaner.c `
+            /link /SUBSYSTEM:CONSOLE /MANIFEST:NO `
+            user32.lib advapi32.lib shell32.lib
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "Cleaner build failed"
+            exit 1
+          }
+          $sz = (Get-Item cleaner.exe).Length
+          Write-Host "Cleaner built: cleaner.exe ($sz bytes)"
+
       # ---- Step 4: Package release ----
       - name: Package release
         run: |
           New-Item -ItemType Directory -Force -Path release | Out-Null
 
-          # Single exe
+          # Single exe + cleaner
           Copy-Item App\spoofer.exe release\
+          Copy-Item App\cleaner.exe release\
 
           # Also include standalone files for advanced users
           Copy-Item Kernel-Driver\build\hwid_spoofer.sys release\
@@ -170,8 +186,9 @@ jobs:
           Semua driver sudah embedded di dalam spoofer.exe!
           Tidak perlu file tambahan.
 
-          Files (untuk advanced users):
-          - spoofer.exe          : Single-exe GUI app (semua embedded)
+          Files:
+          - spoofer.exe          : Single-exe GUI app (semua driver embedded)
+          - cleaner.exe          : Trace cleaner (jalankan sebelum unban)
           - hwid_spoofer.sys     : Kernel boot driver (standalone)
           - rtkiow10x64.sys      : BYOVD driver (standalone)
           "@ | Out-File release\README.txt -Encoding UTF8
@@ -186,6 +203,7 @@ jobs:
           name: hwid-spoofer-app
           path: |
             release/spoofer.exe
+            release/cleaner.exe
             release/hwid_spoofer.sys
             release/rtkiow10x64.sys
 

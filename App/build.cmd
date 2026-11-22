@@ -61,15 +61,27 @@ if errorlevel 1 (
     exit /b 1
 )
 
+:: Build cleaner
+echo [*] Compiling cleaner.c...
+cl /nologo /O2 /W3 /DUNICODE /D_UNICODE /Fe:cleaner.exe cleaner.c ^
+    /link /SUBSYSTEM:CONSOLE /MANIFEST:NO ^
+    user32.lib advapi32.lib shell32.lib
+
+if errorlevel 1 (
+    echo [-] Cleaner build failed
+) else (
+    echo [+] cleaner.exe built
+)
+
 :: Cleanup
 del /q *.obj 2>nul
 
 echo.
 echo ========================================
-echo [+] BUILD SUCCESS: spoofer.exe
+echo [+] BUILD SUCCESS
 echo ========================================
 echo.
-echo   Single EXE with embedded drivers!
-echo   Just run spoofer.exe as Administrator.
+echo   spoofer.exe  — GUI app (semua driver embedded)
+echo   cleaner.exe  — Trace cleaner
 echo.
 pause
