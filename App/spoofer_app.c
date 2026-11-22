@@ -320,7 +320,7 @@ static void GenerateSpoofConfig(void)
         hex[8],hex[9],hex[10],hex[11],hex[12],hex[13],hex[14],
         hex[15],hex[16],hex[17],hex[18],hex[19],hex[20],hex[21],
         hex[22],hex[23],hex[24],hex[25],hex[26],hex[27],hex[28],
-        hex[29],hex[30],hex[31]);
+        hex[29],hex[30]);
 
     sprintf_s(g_Config.DiskSerial,sizeof(g_Config.DiskSerial),
         "%04X_%04X_%04X_%04X",
@@ -341,7 +341,7 @@ static void GenerateSpoofConfig(void)
         hex[8],hex[9],hex[10],hex[11],hex[12],hex[13],hex[14],
         hex[15],hex[16],hex[17],hex[18],hex[19],hex[20],hex[21],
         hex[22],hex[23],hex[24],hex[25],hex[26],hex[27],hex[28],
-        hex[29],hex[30],hex[31]);
+        hex[29],hex[30]);
 
     RandHexStringW(hex,32);
     swprintf_s(g_Config.HwProfileGuid,42,
@@ -350,7 +350,7 @@ static void GenerateSpoofConfig(void)
         hex[8],hex[9],hex[10],hex[11],hex[12],hex[13],hex[14],
         hex[15],hex[16],hex[17],hex[18],hex[19],hex[20],hex[21],
         hex[22],hex[23],hex[24],hex[25],hex[26],hex[27],hex[28],
-        hex[29],hex[30],hex[31]);
+        hex[29],hex[30]);
 
     WCHAR cn[9]; for (int i=0;i<8;i++) cn[i]=(WCHAR)RandAlphaNum(); cn[8]=L'\0';
     swprintf_s(g_Config.ComputerName,16,L"DESKTOP-%s",cn);

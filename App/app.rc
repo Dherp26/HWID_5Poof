@@ -1,4 +1,8 @@
 #include "resource.h"
+#include <winuser.h>
+
+/* UAC manifest — require administrator */
+1 RT_MANIFEST "spoofer.manifest"
 
 /* Embedded driver files — packed into single exe */
 IDR_SPOOFER_SYS  RCDATA  "drivers\\hwid_spoofer.sys"

@@ -49,10 +49,9 @@ if errorlevel 1 (
 :: Compile main source
 echo [*] Compiling spoofer_app.c...
 cl /nologo /O2 /W3 /DUNICODE /D_UNICODE /Fe:spoofer.exe spoofer_app.c %RES_OBJ% ^
-    /link /SUBSYSTEM:WINDOWS ^
+    /link /SUBSYSTEM:WINDOWS /MANIFEST:NO ^
     user32.lib gdi32.lib ntdll.lib advapi32.lib setupapi.lib ^
-    iphlpapi.lib shell32.lib comctl32.lib msimg32.lib ^
-    /MANIFEST:EMBED /MANIFESTINPUT:spoofer.manifest
+    iphlpapi.lib shell32.lib comctl32.lib msimg32.lib
 
 if errorlevel 1 (
     echo.
