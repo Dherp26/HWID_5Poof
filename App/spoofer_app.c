@@ -1820,10 +1820,13 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR cmdLine, int cmdSho
     wc.lpfnWndProc = WndProc;
     wc.hInstance = hInst;
     wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
-    wc.hbrBackground = NULL;
+    wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
     wc.lpszClassName = L"HwidSpooferApp";
     wc.hIcon = LoadIconW(hInst, MAKEINTRESOURCE(IDI_APPICON));
-    RegisterClassExW(&wc);
+    if (!RegisterClassExW(&wc)) {
+        MessageBoxW(NULL, L"RegisterClassEx gagal!", L"Error", MB_ICONERROR);
+        return 1;
+    }
 
     int sx = GetSystemMetrics(SM_CXSCREEN);
     int sy = GetSystemMetrics(SM_CYSCREEN);
@@ -1836,8 +1839,16 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR cmdLine, int cmdSho
         (sx-WND_W)/2, (sy-WND_H)/2, WND_W, WND_H,
         NULL, NULL, hInst, NULL);
 
+    if (!hWnd) {
+        DWORD err = GetLastError();
+        WCHAR buf[128];
+        swprintf_s(buf, 128, L"CreateWindow gagal! Error: %lu", err);
+        MessageBoxW(NULL, buf, L"Error", MB_ICONERROR);
+        return 1;
+    }
+
     SetLayeredWindowAttributes(hWnd, 0, 255, LWA_ALPHA);
-    ShowWindow(hWnd, cmdShow);
+    ShowWindow(hWnd, SW_SHOW);
     UpdateWindow(hWnd);
 
     MSG msg;

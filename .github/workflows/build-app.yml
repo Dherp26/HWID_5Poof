@@ -130,7 +130,7 @@ jobs:
         working-directory: App
         run: |
           Write-Host "Building spoofer.exe..."
-          & cl.exe /nologo /O2 /W3 /DUNICODE /D_UNICODE `
+          & cl.exe /nologo /O2 /W3 /MT /DUNICODE /D_UNICODE `
             /Fe:spoofer.exe spoofer_app.c app.res `
             /link /SUBSYSTEM:WINDOWS /MANIFEST:NO `
             user32.lib gdi32.lib ntdll.lib advapi32.lib setupapi.lib `
@@ -148,7 +148,7 @@ jobs:
         working-directory: App
         run: |
           Write-Host "Building cleaner.exe..."
-          & cl.exe /nologo /O2 /W3 /DUNICODE /D_UNICODE `
+          & cl.exe /nologo /O2 /W3 /MT /DUNICODE /D_UNICODE `
             /Fe:cleaner.exe cleaner.c `
             /link /SUBSYSTEM:CONSOLE /MANIFEST:NO `
             user32.lib advapi32.lib shell32.lib
