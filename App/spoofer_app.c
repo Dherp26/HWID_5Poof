@@ -1797,6 +1797,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR cmdLine, int cmdSho
     (void)hPrev; (void)cmdLine;
     g_hInst = hInst;
 
+    MessageBoxW(NULL, L"App started — jika ini muncul, app bisa jalan.\nKalau window tidak muncul setelah OK, masalah di GUI.", L"Debug", MB_OK);
+
     if (!IsAdmin()) {
         MessageBoxW(NULL,
             L"Harus dijalankan sebagai Administrator!\n\nRight-click > Run as administrator",
