@@ -440,7 +440,7 @@ static void SpoofSmbiosRegistry(void)
     LONG r = RegOpenKeyExW(HKEY_LOCAL_MACHINE,
         L"SYSTEM\\CurrentControlSet\\Services\\mssmbios\\Data",
         0, KEY_READ | KEY_WRITE, &hKey);
-    if (r != ERROR_SUCCESS) { LogFail(L"SMBIOS registry gagal: %ld", r); return; }
+    if (r != ERROR_SUCCESS) { LogFail(L"SMBIOS registry failed: %ld", r); return; }
 
     DWORD dataSize = 0; DWORD type;
     RegQueryValueExW(hKey, L"SMBiosData", NULL, &type, NULL, &dataSize);
@@ -506,7 +506,7 @@ static void SpoofSmbiosRegistry(void)
     RegSetValueExW(hKey, L"SMBiosData", 0, REG_BINARY, raw, dataSize);
     RegCloseKey(hKey);
     free(raw);
-    LogOk(L"SMBIOS registry patched (manufacturer tetap)");
+    LogOk(L"SMBIOS registry patched (manufacturer preserved)");
 }
 
 static void SpoofBiosRegistry(void)
@@ -1052,7 +1052,7 @@ static DWORD WINAPI ThreadBootDriverInstall(LPVOID lpParam)
 
     LogInfo(L"Extracting drivers from exe...");
     if (!ExtractResource(IDR_SPOOFER_SYS, spooferPath)) {
-        LogFail(L"hwid_spoofer.sys extract gagal (not embedded?)");
+        LogFail(L"hwid_spoofer.sys extraction failed (not embedded?)");
         return 1;
     }
     ExtractResource(IDR_RTKIO_SYS, rtkioPath);
@@ -1068,11 +1068,11 @@ static DWORD WINAPI ThreadBootDriverInstall(LPVOID lpParam)
     BOOL vulnOk = TryLoadVulnDriver(tmpDir, L"rtkiow10x64.sys",
         RTKIO_SERVICE_NAME, RTKIO_DEVICE_NAME, VULN_RTKIO);
     if (!vulnOk) {
-        LogInfo(L"RTKIO gagal, coba NAL (sawaf64e)...");
+        LogInfo(L"RTKIO failed, trying NAL (sawaf64e)...");
         vulnOk = TryLoadVulnDriver(tmpDir, L"sawaf64e.sys",
             NAL_SERVICE_NAME, NAL_DEVICE_NAME, VULN_NAL);
     }
-    if (!vulnOk) { LogFail(L"BYOVD gagal (kedua driver)"); goto cleanup_files; }
+    if (!vulnOk) { LogFail(L"BYOVD failed (both drivers)"); goto cleanup_files; }
     LogOk(L"BYOVD loaded");
 
     /* Phase 2: DTB */
@@ -1097,11 +1097,11 @@ static DWORD WINAPI ThreadBootDriverInstall(LPVOID lpParam)
         WCHAR sysDrvPath[MAX_PATH];
         swprintf_s(sysDrvPath, MAX_PATH, L"%s\\drivers\\hwidsvc.sys", sysDir);
         if (!CopyFileW(spooferPath, sysDrvPath, FALSE)) {
-            LogFail(L"Copy driver ke System32 gagal");
+            LogFail(L"Failed to copy driver to System32");
             RestoreDSE(); UnloadVulnDriver(); goto cleanup_files;
         }
         if (!SvcCreateBootDriver(sysDrvPath, L"hwidsvc")) {
-            LogFail(L"Boot driver register gagal");
+            LogFail(L"Boot driver registration failed");
             RestoreDSE(); UnloadVulnDriver(); goto cleanup_files;
         }
         LogOk(L"Boot driver registered: hwidsvc");
@@ -1131,7 +1131,7 @@ static DWORD WINAPI ThreadBootDriverInstall(LPVOID lpParam)
     SpoofSecureBootRegistry();
     FlushNetworkState();
 
-    LogOk(L"Boot driver + permanent spoof selesai!");
+    LogOk(L"Boot driver + permanent spoof complete!");
     g_MoboLocked = TRUE;
     InvalidateRect(g_hWnd, NULL, FALSE);
 
@@ -1173,7 +1173,7 @@ static DWORD WINAPI ThreadTpmSpoof(LPVOID lpParam)
             BOOL vulnOk = TryLoadVulnDriver(tmpDir, L"rtkiow10x64.sys",
                 RTKIO_SERVICE_NAME, RTKIO_DEVICE_NAME, VULN_RTKIO);
             if (!vulnOk) {
-                LogInfo(L"RTKIO gagal, coba NAL...");
+                LogInfo(L"RTKIO failed, trying NAL...");
                 vulnOk = TryLoadVulnDriver(tmpDir, L"sawaf64e.sys",
                     NAL_SERVICE_NAME, NAL_DEVICE_NAME, VULN_NAL);
             }
@@ -1215,7 +1215,7 @@ static DWORD WINAPI ThreadTpmSpoof(LPVOID lpParam)
     WCHAR cmd[] = L"cmd /c del /q /f %SYSTEMROOT%\\Prefetch\\*.pf >nul 2>&1";
     CreateProcessW(NULL,cmd,NULL,NULL,FALSE,CREATE_NO_WINDOW,NULL,NULL,&si,&pi);
     WaitForSingleObject(pi.hProcess,5000); CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
-    LogOk(L"TPM Spoof selesai!");
+    LogOk(L"TPM Spoof complete!");
     g_MoboLocked = TRUE;
     InvalidateRect(g_hWnd, NULL, FALSE);
     return 0;
@@ -1226,8 +1226,8 @@ static DWORD WINAPI ThreadPermanentSpoof(LPVOID lpParam)
     (void)lpParam;
     LogInfo(L"Permanent Spoof starting...");
     SeedInit();
-    if (!LoadSpoofConfig()) { GenerateSpoofConfig(); SaveSpoofConfig(); LogOk(L"Config baru"); }
-    else LogInfo(L"Config lama dipakai");
+    if (!LoadSpoofConfig()) { GenerateSpoofConfig(); SaveSpoofConfig(); LogOk(L"New config generated"); }
+    else LogInfo(L"Using existing config");
 
     /* Try boot driver install if resources are embedded */
     HRSRC hTest = FindResourceW(g_hInst, MAKEINTRESOURCE(IDR_SPOOFER_SYS), RT_RCDATA);
@@ -1247,7 +1247,7 @@ static DWORD WINAPI ThreadPermanentSpoof(LPVOID lpParam)
             BOOL vulnOk = TryLoadVulnDriver(tmpDir, L"rtkiow10x64.sys",
                 RTKIO_SERVICE_NAME, RTKIO_DEVICE_NAME, VULN_RTKIO);
             if (!vulnOk) {
-                LogInfo(L"RTKIO gagal, coba NAL...");
+                LogInfo(L"RTKIO failed, trying NAL...");
                 vulnOk = TryLoadVulnDriver(tmpDir, L"sawaf64e.sys",
                     NAL_SERVICE_NAME, NAL_DEVICE_NAME, VULN_NAL);
             }
@@ -1299,7 +1299,7 @@ static DWORD WINAPI ThreadPermanentSpoof(LPVOID lpParam)
     WCHAR cmd[] = L"cmd /c del /q /f %SYSTEMROOT%\\Prefetch\\*.pf >nul 2>&1";
     CreateProcessW(NULL,cmd,NULL,NULL,FALSE,CREATE_NO_WINDOW,NULL,NULL,&si,&pi);
     WaitForSingleObject(pi.hProcess,5000); CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
-    LogOk(L"Permanent Spoof selesai! Reboot untuk apply volume serial.");
+    LogOk(L"Permanent Spoof complete! Reboot to apply volume serial.");
     g_MoboLocked = TRUE;
     InvalidateRect(g_hWnd, NULL, FALSE);
     return 0;
@@ -1729,7 +1729,7 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
                 RegDeleteValueW(hKey,L"Seed"); RegCloseKey(hKey); }
             RegDeleteKeyW(HKEY_LOCAL_MACHINE, CONFIG_REG_PATH);
             SeedInit();
-            LogOk(L"Seed baru: %s", g_SeedText);
+            LogOk(L"New seed: %s", g_SeedText);
             InvalidateRect(hWnd,NULL,FALSE);
             break;
         }
@@ -1797,11 +1797,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR cmdLine, int cmdSho
     (void)hPrev; (void)cmdLine;
     g_hInst = hInst;
 
-    MessageBoxW(NULL, L"App started — jika ini muncul, app bisa jalan.\nKalau window tidak muncul setelah OK, masalah di GUI.", L"Debug", MB_OK);
-
     if (!IsAdmin()) {
         MessageBoxW(NULL,
-            L"Harus dijalankan sebagai Administrator!\n\nRight-click > Run as administrator",
+            L"Must be run as Administrator!\n\nRight-click > Run as administrator",
             L"HWID Spoofer", MB_ICONERROR);
         return 1;
     }
@@ -1826,7 +1824,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR cmdLine, int cmdSho
     wc.lpszClassName = L"HwidSpooferApp";
     wc.hIcon = LoadIconW(hInst, MAKEINTRESOURCE(IDI_APPICON));
     if (!RegisterClassExW(&wc)) {
-        MessageBoxW(NULL, L"RegisterClassEx gagal!", L"Error", MB_ICONERROR);
+        MessageBoxW(NULL, L"RegisterClassEx failed!", L"Error", MB_ICONERROR);
         return 1;
     }
 
@@ -1844,7 +1842,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR cmdLine, int cmdSho
     if (!hWnd) {
         DWORD err = GetLastError();
         WCHAR buf[128];
-        swprintf_s(buf, 128, L"CreateWindow gagal! Error: %lu", err);
+        swprintf_s(buf, 128, L"CreateWindow failed! Error: %lu", err);
         MessageBoxW(NULL, buf, L"Error", MB_ICONERROR);
         return 1;
     }

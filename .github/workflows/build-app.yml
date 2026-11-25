@@ -176,19 +176,19 @@ jobs:
           HWID Spoofer — Unified App v1.0 (Single EXE)
           ==============================================
 
-          Cara pakai:
-          1. Jalankan spoofer.exe sebagai Administrator
-          2. Tab Spoofer > UEFI > TPM Spoof (untuk TPM/fTPM spoof)
-          3. Tab Spoofer > EFI > Permanent Spoof (untuk full spoof + boot driver)
-          4. Tab Device > Check Serials (untuk verifikasi)
+          How to use:
+          1. Run spoofer.exe as Administrator
+          2. Tab Spoofer > UEFI > TPM Spoof (for TPM/fTPM spoof)
+          3. Tab Spoofer > EFI > Permanent Spoof (for full spoof + boot driver)
+          4. Tab Device > Check Serials (to verify)
           5. Reboot
 
-          Semua driver sudah embedded di dalam spoofer.exe!
-          Tidak perlu file tambahan.
+          All drivers are embedded inside spoofer.exe!
+          No additional files needed.
 
           Files:
-          - spoofer.exe          : Single-exe GUI app (semua driver embedded)
-          - cleaner.exe          : Trace cleaner (jalankan sebelum unban)
+          - spoofer.exe          : Single-exe GUI app (all drivers embedded)
+          - cleaner.exe          : Trace cleaner (run before unban)
           - hwid_spoofer.sys     : Kernel boot driver (standalone)
           - rtkiow10x64.sys      : BYOVD driver (standalone)
           "@ | Out-File release\README.txt -Encoding UTF8
@@ -215,25 +215,25 @@ jobs:
           body: |
             ## HWID Spoofer — Unified GUI App v1.0
 
-            **Single EXE** — semua driver embedded, tinggal jalankan!
+            **Single EXE** — all drivers embedded, just run it!
 
             Commit: ${{ github.sha }}
 
-            **Fitur:**
+            **Features:**
             - Dark theme GUI (Eon-style)
-            - Tab Spoofer: TPM Spoof (UEFI) + Permanent Spoof (EFI)
-            - Tab Device: Check Serials (DISK, MOBO, Display, UUID, GPU, Network)
-            - BYOVD + DSE bypass + boot driver install (otomatis)
-            - Seed-based serial (konsisten setelah reboot)
+            - Spoofer tab: TPM Spoof (UEFI) + Permanent Spoof (EFI)
+            - Device tab: Check Serials (DISK, MOBO, Display, UUID, GPU, Network)
+            - BYOVD + DSE bypass + boot driver install (automatic)
+            - Seed-based serials (consistent after reboot)
             - Ethernet/GPU spoof toggle
-            - Motherboard auto-detect (Lenovo tetap manufacturer)
+            - Motherboard auto-detect (preserves manufacturer)
             - Prefetch cleanup + network flush
 
-            **Cara pakai:**
+            **How to use:**
             1. Download `hwid-spoofer-app-v1.0.zip`
             2. Extract
-            3. Jalankan `spoofer.exe` sebagai Administrator
-            4. Pilih spoof yang diinginkan
+            3. Run `spoofer.exe` as Administrator
+            4. Choose your spoof method
             5. Reboot
 
           files: |

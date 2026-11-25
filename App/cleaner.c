@@ -1,10 +1,10 @@
 /*
  * HWID Spoofer — Trace Cleaner
- * Membersihkan semua trace dari spoofer, Valorant/Vanguard, dan sistem
+ * Clean all traces from spoofer, Valorant/Vanguard, and system
  * Compile: cl /nologo /O2 /W3 /DUNICODE /D_UNICODE /Fe:cleaner.exe cleaner.c
  *          /link /SUBSYSTEM:CONSOLE user32.lib advapi32.lib shell32.lib
  *          /MANIFEST:NO
- * Jalankan sebagai Administrator setelah uninstall spoofer
+ * Run as Administrator after uninstalling spoofer
  */
 
 #define WIN32_LEAN_AND_MEAN
@@ -40,7 +40,7 @@ static void PrintBanner(void)
     printf("\n");
     printf(CON_PURPLE "  ╔══════════════════════════════════════════╗\n");
     printf("  ║     HWID Spoofer — Trace Cleaner         ║\n");
-    printf("  ║     Bersihkan semua jejak spoofer         ║\n");
+    printf("  ║     Clean all spoofer traces               ║\n");
     printf("  ╚══════════════════════════════════════════╝\n" CON_RESET);
     printf("\n");
 }
@@ -116,12 +116,12 @@ static void UninstallService(const WCHAR *svcName, const char *label)
         SERVICE_STATUS ss;
         ControlService(svc, SERVICE_CONTROL_STOP, &ss);
         if (DeleteService(svc))
-            LogOk("Service '%s' dihapus", label);
+            LogOk("Service '%s' removed", label);
         else
-            LogFail("Gagal hapus service '%s' (err=%lu)", label, GetLastError());
+            LogFail("Failed to remove service '%s' (err=%lu)", label, GetLastError());
         CloseServiceHandle(svc);
     } else {
-        LogInfo("Service '%s' tidak ditemukan (sudah bersih)", label);
+        LogInfo("Service '%s' not found (already clean)", label);
     }
     CloseServiceHandle(scm);
 }
@@ -152,7 +152,7 @@ static void CleanSpooferDrivers(void)
         if (DeleteFileW(path))
             LogOk("Deleted: System32%ls", drvFiles[i]);
         else if (GetLastError() == ERROR_FILE_NOT_FOUND)
-            LogInfo("Not found: System32%ls (sudah bersih)", drvFiles[i]);
+            LogInfo("Not found: System32%ls (already clean)", drvFiles[i]);
     }
 
     /* Clean temp extraction folder */
@@ -170,7 +170,7 @@ static void CleanSpooferDrivers(void)
         DeleteFileW(path);
     }
     RemoveDirectoryW(tmpDir);
-    LogOk("Temp folder dibersihkan");
+    LogOk("Temp folder cleaned");
 }
 
 /* ================================================================
@@ -181,11 +181,11 @@ static void RegDeleteTree2(HKEY root, const WCHAR *subkey, const char *label)
 {
     LSTATUS st = RegDeleteTreeW(root, subkey);
     if (st == ERROR_SUCCESS)
-        LogOk("Registry dihapus: %s", label);
+        LogOk("Registry deleted: %s", label);
     else if (st == ERROR_FILE_NOT_FOUND)
-        LogInfo("Registry tidak ada: %s (sudah bersih)", label);
+        LogInfo("Registry not found: %s (already clean)", label);
     else
-        LogFail("Gagal hapus registry: %s (err=%ld)", label, st);
+        LogFail("Failed to delete registry: %s (err=%ld)", label, st);
 }
 
 static void RegDeleteVal(HKEY root, const WCHAR *subkey, const WCHAR *val, const char *label)
@@ -194,7 +194,7 @@ static void RegDeleteVal(HKEY root, const WCHAR *subkey, const WCHAR *val, const
     if (RegOpenKeyExW(root, subkey, 0, KEY_SET_VALUE, &hKey) == ERROR_SUCCESS) {
         LSTATUS st = RegDeleteValueW(hKey, val);
         if (st == ERROR_SUCCESS)
-            LogOk("Registry value dihapus: %s", label);
+            LogOk("Registry value deleted: %s", label);
         RegCloseKey(hKey);
     }
 }
@@ -231,7 +231,7 @@ static void CleanSpooferRegistry(void)
         }
         RegCloseKey(hNet);
     }
-    LogOk("NIC MAC registry dibersihkan");
+    LogOk("NIC MAC registry cleaned");
 }
 
 /* ================================================================
@@ -243,10 +243,10 @@ static void CleanPrefetch(void)
     LogSection("PHASE 3: Clean Prefetch");
 
     RunCmd(L"cmd /c del /q /f %SYSTEMROOT%\\Prefetch\\*.pf >nul 2>&1", 10000);
-    LogOk("Prefetch files dihapus");
+    LogOk("Prefetch files deleted");
 
     RunCmd(L"cmd /c del /q /f %SYSTEMROOT%\\Prefetch\\*.db >nul 2>&1", 5000);
-    LogOk("Prefetch database dihapus");
+    LogOk("Prefetch database deleted");
 }
 
 /* ================================================================
@@ -281,7 +281,7 @@ static void CleanEventLogs(void)
         RunCmd(cmd, 5000);
         cleaned++;
     }
-    LogOk("Event logs dibersihkan (%d logs)", cleaned);
+    LogOk("Event logs cleared (%d logs)", cleaned);
 }
 
 /* ================================================================
@@ -337,14 +337,14 @@ static void CleanAmCache(void)
         }
         RegCloseKey(hBam);
     }
-    LogOk("BAM entries dibersihkan");
+    LogOk("BAM entries cleaned");
 
     /* AmCache.hve — can't directly edit mounted hive, schedule deletion */
     WCHAR amcachePath[MAX_PATH];
     GetWindowsDirectoryW(amcachePath, MAX_PATH);
     wcscat(amcachePath, L"\\appcompat\\Programs\\Amcache.hve");
     if (GetFileAttributesW(amcachePath) != INVALID_FILE_ATTRIBUTES)
-        LogInfo("AmCache.hve ada — akan dibersihkan setelah reboot");
+        LogInfo("AmCache.hve found — will be cleaned after reboot");
 }
 
 /* ================================================================
@@ -356,10 +356,10 @@ static void CleanUsnJournal(void)
     LogSection("PHASE 6: Clean USN Journal");
 
     RunCmd(L"cmd /c fsutil usn deletejournal /d C: >nul 2>&1", 15000);
-    LogOk("USN Journal C: dihapus");
+    LogOk("USN Journal C: deleted");
 
     RunCmd(L"cmd /c fsutil usn createjournal m=1000 a=100 C: >nul 2>&1", 5000);
-    LogOk("USN Journal C: dibuat ulang (bersih)");
+    LogOk("USN Journal C: recreated (clean)");
 }
 
 /* ================================================================
@@ -437,7 +437,7 @@ static void CleanValorant(void)
         swprintf(vgcDir, MAX_PATH, L"%s\\Riot Vanguard", progData);
         if (GetFileAttributesW(vgcDir) != INVALID_FILE_ATTRIBUTES) {
             DeleteDirRecursive(vgcDir);
-            LogOk("Riot Vanguard data dihapus");
+            LogOk("Riot Vanguard data deleted");
         }
     }
 
@@ -475,11 +475,11 @@ static void CleanValorant(void)
     WCHAR vgkPath[MAX_PATH];
     swprintf(vgkPath, MAX_PATH, L"%s\\drivers\\vgk.sys", sysDir);
     if (DeleteFileW(vgkPath))
-        LogOk("vgk.sys driver dihapus");
+        LogOk("vgk.sys driver deleted");
 
     /* Vanguard event logs */
     RunCmd(L"cmd /c wevtutil cl \"Riot Vanguard\" >nul 2>&1", 3000);
-    LogOk("Vanguard event logs dibersihkan");
+    LogOk("Vanguard event logs cleared");
 }
 
 /* ================================================================
@@ -504,18 +504,18 @@ static void CleanMiscTraces(void)
         DeleteDirRecursive(werReport);
         CreateDirectoryW(werReport, NULL);
     }
-    LogOk("Crash dumps & WER reports dibersihkan");
+    LogOk("Crash dumps & WER reports cleaned");
 
     /* Recent docs / jump lists */
     RunCmd(L"cmd /c del /q /f \"%APPDATA%\\Microsoft\\Windows\\Recent\\*\" >nul 2>&1", 5000);
     RunCmd(L"cmd /c del /q /f \"%APPDATA%\\Microsoft\\Windows\\Recent\\AutomaticDestinations\\*\" >nul 2>&1", 5000);
     RunCmd(L"cmd /c del /q /f \"%APPDATA%\\Microsoft\\Windows\\Recent\\CustomDestinations\\*\" >nul 2>&1", 5000);
-    LogOk("Recent files & jump lists dibersihkan");
+    LogOk("Recent files & jump lists cleaned");
 
     /* Temp files */
     RunCmd(L"cmd /c del /q /f /s %TEMP%\\*.tmp >nul 2>&1", 10000);
     RunCmd(L"cmd /c del /q /f /s %TEMP%\\*.log >nul 2>&1", 5000);
-    LogOk("Temp files dibersihkan");
+    LogOk("Temp files cleaned");
 
     /* MUI Cache — tracks exe names */
     RegDeleteTree2(HKEY_CURRENT_USER,
@@ -549,7 +549,7 @@ static void CleanBluetooth(void)
     RegDeleteTree2(HKEY_LOCAL_MACHINE,
         L"SYSTEM\\CurrentControlSet\\Services\\BTHPORT\\Parameters\\Devices",
         "Bluetooth paired devices");
-    LogOk("Bluetooth device history dibersihkan");
+    LogOk("Bluetooth device history cleaned");
 }
 
 /* ================================================================
@@ -566,10 +566,10 @@ static void VerifyClean(void)
     if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\HwidSpoof",
         0, KEY_READ, &hKey) == ERROR_SUCCESS) {
         RegCloseKey(hKey);
-        LogFail("HwidSpoof registry masih ada!");
+        LogFail("HwidSpoof registry still exists!");
         issues++;
     } else {
-        LogOk("HwidSpoof registry: bersih");
+        LogOk("HwidSpoof registry: clean");
     }
 
     SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
@@ -578,11 +578,11 @@ static void VerifyClean(void)
         for (int i = 0; svcs[i]; i++) {
             SC_HANDLE svc = OpenServiceW(scm, svcs[i], SERVICE_QUERY_STATUS);
             if (svc) {
-                LogFail("Service %ls masih ada!", svcs[i]);
+                LogFail("Service %ls still exists!", svcs[i]);
                 CloseServiceHandle(svc);
                 issues++;
             } else {
-                LogOk("Service %ls: bersih", svcs[i]);
+                LogOk("Service %ls: clean", svcs[i]);
             }
         }
         CloseServiceHandle(scm);
@@ -595,18 +595,18 @@ static void VerifyClean(void)
         WCHAR path[MAX_PATH];
         swprintf(path, MAX_PATH, L"%s\\drivers\\%s", sysDir, drvs[i]);
         if (GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES) {
-            LogFail("%ls masih ada di System32!", drvs[i]);
+            LogFail("%ls still exists in System32!", drvs[i]);
             issues++;
         } else {
-            LogOk("%ls: bersih", drvs[i]);
+            LogOk("%ls: clean", drvs[i]);
         }
     }
 
     printf("\n");
     if (issues == 0)
-        printf(CON_GREEN "  ✓ Semua bersih! Restart PC untuk menyelesaikan.\n" CON_RESET);
+        printf(CON_GREEN "  ✓ All clean! Restart PC to complete.\n" CON_RESET);
     else
-        printf(CON_RED "  ✗ %d masalah ditemukan — coba jalankan cleaner lagi.\n" CON_RESET, issues);
+        printf(CON_RED "  ✗ %d issues found — try running cleaner again.\n" CON_RESET, issues);
 }
 
 /* ================================================================
@@ -630,12 +630,12 @@ int wmain(int argc, WCHAR *argv[])
         FreeSid(adminGroup);
     }
     if (!isAdmin) {
-        printf(CON_RED "  [!] Harus dijalankan sebagai Administrator!\n" CON_RESET);
-        printf("      Klik kanan > Run as administrator\n\n");
+        printf(CON_RED "  [!] Must be run as Administrator!\n" CON_RESET);
+        printf("      Right-click > Run as administrator\n\n");
         return 1;
     }
 
-    LogInfo("Memulai pembersihan...");
+    LogInfo("Starting cleanup...");
 
     CleanSpooferDrivers();    /* Phase 1 */
     CleanSpooferRegistry();   /* Phase 2 */
@@ -650,7 +650,7 @@ int wmain(int argc, WCHAR *argv[])
 
     VerifyClean();            /* Verify */
 
-    printf("\n" CON_YELLOW "  Tekan Enter untuk keluar..." CON_RESET);
+    printf("\n" CON_YELLOW "  Press Enter to exit..." CON_RESET);
     getchar();
     return 0;
 }

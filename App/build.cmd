@@ -81,7 +81,7 @@ echo ========================================
 echo [+] BUILD SUCCESS
 echo ========================================
 echo.
-echo   spoofer.exe  — GUI app (semua driver embedded)
+echo   spoofer.exe  — GUI app (all drivers embedded)
 echo   cleaner.exe  — Trace cleaner
 echo.
 pause
