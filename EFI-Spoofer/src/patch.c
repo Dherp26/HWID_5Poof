@@ -142,8 +142,8 @@ static void PatchType1(UINT64 tableAddr, RNG_STATE *rng)
     uuid[6] = (uuid[6] & 0x0F) | 0x40;
     uuid[8] = (uuid[8] & 0x3F) | 0x80;
 
-    /* Manufacturer & ProductName — KEEP ORIGINAL (avmremake style) */
-    Print(L"[DONE] Type1: Serial + UUID randomized, Manufacturer/Product kept\n");
+    /* Manufacturer & ProductName — KEEP ORIGINAL (never randomize) */
+    Print(L"[DONE] Type1: Serial + UUID randomized, Manufacturer/Product KEPT\n");
 }
 
 static void PatchType2(UINT64 tableAddr, RNG_STATE *rng)
