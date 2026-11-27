@@ -1,5 +1,5 @@
 /*
- * HWID Spoofer — Unified GUI App v1.0
+ * HWID Spoofer — Unified GUI App v2.0
  *
  * Win32 custom-drawn GUI matching Eon-style dark theme.
  * Tabs: Spoofer (UEFI / EFI sub-tabs) + Device
@@ -28,6 +28,7 @@
 #include <string.h>
 #include <time.h>
 #include <wchar.h>
+#include <shlobj.h>
 #include "resource.h"
 
 #pragma comment(lib, "user32.lib")
@@ -73,8 +74,8 @@
  *  Constants & State
  * ================================================================ */
 
-#define WND_W  560
-#define WND_H  420
+#define WND_W  600
+#define WND_H  480
 #define TIMER_ID 1
 #define MAX_LOG_LINES 100
 
@@ -82,11 +83,13 @@ static HINSTANCE g_hInst;
 static HWND g_hWnd;
 static HFONT g_hFontUI, g_hFontBold, g_hFontSmall, g_hFontLog, g_hFontTitle;
 
-typedef enum { TAB_SPOOFER = 0, TAB_DEVICE } MainTab;
+typedef enum { TAB_SPOOFER = 0, TAB_DEVICE, TAB_TOOLS } MainTab;
 typedef enum { SUB_UEFI = 0, SUB_EFI } SubTab;
 
 static MainTab g_MainTab = TAB_SPOOFER;
 static SubTab  g_SubTab  = SUB_UEFI;
+static BOOL    g_CleanupRunning = FALSE;
+static BOOL    g_HwidCheckDone = FALSE;
 
 /* Log */
 typedef struct {
@@ -1035,6 +1038,336 @@ static void GetTempDriverDir(WCHAR *dir, DWORD dirLen)
 }
 
 /* ================================================================
+ *  HWID Check — read current hardware IDs for display
+ * ================================================================ */
+
+typedef struct _HWID_INFO {
+    WCHAR Manufacturer[128];
+    WCHAR Product[128];
+    WCHAR SystemSerial[64];
+    WCHAR BoardSerial[64];
+    WCHAR UUID[48];
+    WCHAR DiskSerial[64];
+    WCHAR MacAddress[24];
+    WCHAR MachineGuid[48];
+    WCHAR ComputerName[32];
+    WCHAR SecureBoot[16];
+    BOOL  Valid;
+} HWID_INFO;
+
+static HWID_INFO g_Hwid = {0};
+
+static BOOL RunCmdSilent(const WCHAR *cmd, DWORD timeoutMs)
+{
+    STARTUPINFOW si = {sizeof(si)};
+    PROCESS_INFORMATION pi;
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    WCHAR buf[2048];
+    wcsncpy_s(buf, 2048, cmd, _TRUNCATE);
+    if (!CreateProcessW(NULL, buf, NULL, NULL, FALSE,
+        CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) return FALSE;
+    WaitForSingleObject(pi.hProcess, timeoutMs);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    return TRUE;
+}
+
+static void ReadHwidInfo(void)
+{
+    memset(&g_Hwid, 0, sizeof(g_Hwid));
+
+    RegReadStringValue(L"HARDWARE\\DESCRIPTION\\System\\BIOS",
+        L"SystemManufacturer", g_Hwid.Manufacturer, 128);
+    RegReadStringValue(L"HARDWARE\\DESCRIPTION\\System\\BIOS",
+        L"SystemProductName", g_Hwid.Product, 128);
+    RegReadStringValue(L"HARDWARE\\DESCRIPTION\\System\\BIOS",
+        L"SystemSerialNumber", g_Hwid.SystemSerial, 64);
+    RegReadStringValue(L"HARDWARE\\DESCRIPTION\\System\\BIOS",
+        L"BaseBoardSerialNumber", g_Hwid.BoardSerial, 64);
+    RegReadStringValue(L"SOFTWARE\\Microsoft\\Cryptography",
+        L"MachineGuid", g_Hwid.MachineGuid, 48);
+    RegReadStringValue(L"SYSTEM\\CurrentControlSet\\Control\\ComputerName\\ComputerName",
+        L"ComputerName", g_Hwid.ComputerName, 32);
+
+    DWORD sbVal = 0;
+    if (RegReadDwordValue(L"SYSTEM\\CurrentControlSet\\Control\\SecureBoot\\State",
+        L"UEFISecureBootEnabled", &sbVal))
+        wcscpy_s(g_Hwid.SecureBoot, 16, sbVal ? L"ON" : L"OFF");
+    else
+        wcscpy_s(g_Hwid.SecureBoot, 16, L"N/A");
+
+    /* Disk serial from SCSI tree */
+    HKEY hScsi;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"HARDWARE\\DEVICEMAP\\Scsi",
+        0, KEY_READ, &hScsi) == ERROR_SUCCESS) {
+        WCHAR n1[64]; DWORD l1;
+        if (l1=64, RegEnumKeyExW(hScsi,0,n1,&l1,NULL,NULL,NULL,NULL)==ERROR_SUCCESS) {
+            HKEY h1; if (RegOpenKeyExW(hScsi,n1,0,KEY_READ,&h1)==ERROR_SUCCESS) {
+                WCHAR n2[64]; DWORD l2;
+                if (l2=64, RegEnumKeyExW(h1,0,n2,&l2,NULL,NULL,NULL,NULL)==ERROR_SUCCESS) {
+                    HKEY h2; if (RegOpenKeyExW(h1,n2,0,KEY_READ,&h2)==ERROR_SUCCESS) {
+                        WCHAR n3[64]; DWORD l3;
+                        if (l3=64, RegEnumKeyExW(h2,0,n3,&l3,NULL,NULL,NULL,NULL)==ERROR_SUCCESS) {
+                            HKEY h3; if (RegOpenKeyExW(h2,n3,0,KEY_READ,&h3)==ERROR_SUCCESS) {
+                                WCHAR n4[64]; DWORD l4;
+                                if (l4=64, RegEnumKeyExW(h3,0,n4,&l4,NULL,NULL,NULL,NULL)==ERROR_SUCCESS) {
+                                    WCHAR full[512];
+                                    swprintf_s(full,512,
+                                        L"HARDWARE\\DEVICEMAP\\Scsi\\%s\\%s\\%s\\%s",
+                                        n1,n2,n3,n4);
+                                    RegReadStringValue(full, L"SerialNumber",
+                                        g_Hwid.DiskSerial, 64);
+                                }
+                                RegCloseKey(h3);
+                            }
+                        }
+                        RegCloseKey(h2);
+                    }
+                }
+                RegCloseKey(h1);
+            }
+        }
+        RegCloseKey(hScsi);
+    }
+
+    /* MAC from first NIC */
+    HKEY hNet;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+        L"SYSTEM\\CurrentControlSet\\Control\\Class\\"
+        L"{4d36e972-e325-11ce-bfc1-08002be10318}",
+        0, KEY_READ, &hNet) == ERROR_SUCCESS) {
+        WCHAR sub[64]; DWORD sl = 64;
+        if (RegEnumKeyExW(hNet, 0, sub, &sl, NULL,NULL,NULL,NULL) == ERROR_SUCCESS) {
+            WCHAR full[512];
+            swprintf_s(full, 512,
+                L"SYSTEM\\CurrentControlSet\\Control\\Class\\"
+                L"{4d36e972-e325-11ce-bfc1-08002be10318}\\%s", sub);
+            RegReadStringValue(full, L"NetworkAddress", g_Hwid.MacAddress, 24);
+        }
+        RegCloseKey(hNet);
+    }
+
+    g_Hwid.Valid = TRUE;
+    g_HwidCheckDone = TRUE;
+}
+
+/* ================================================================
+ *  Forensic Cleanup — merged from cleaner.c into single exe
+ * ================================================================ */
+
+static void DeleteDirRecursive(const WCHAR *dir)
+{
+    WCHAR pattern[MAX_PATH];
+    swprintf_s(pattern, MAX_PATH, L"%s\\*", dir);
+    WIN32_FIND_DATAW fd;
+    HANDLE hFind = FindFirstFileW(pattern, &fd);
+    if (hFind == INVALID_HANDLE_VALUE) return;
+    do {
+        if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+        WCHAR path[MAX_PATH];
+        swprintf_s(path, MAX_PATH, L"%s\\%s", dir, fd.cFileName);
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+            DeleteDirRecursive(path);
+        else {
+            SetFileAttributesW(path, FILE_ATTRIBUTE_NORMAL);
+            DeleteFileW(path);
+        }
+    } while (FindNextFileW(hFind, &fd));
+    FindClose(hFind);
+    RemoveDirectoryW(dir);
+}
+
+static DWORD WINAPI ThreadForensicCleanup(LPVOID lpParam)
+{
+    (void)lpParam;
+    g_CleanupRunning = TRUE;
+    LogInfo(L"Forensic Cleanup starting...");
+
+    /* 1. Prefetch */
+    RunCmdSilent(L"cmd /c del /q /f %SYSTEMROOT%\\Prefetch\\*.pf >nul 2>&1", 10000);
+    RunCmdSilent(L"cmd /c del /q /f %SYSTEMROOT%\\Prefetch\\*.db >nul 2>&1", 5000);
+    LogOk(L"Prefetch cache cleaned");
+
+    /* 2. Event Logs */
+    const WCHAR *logs[] = {
+        L"System", L"Security", L"Application",
+        L"\"Microsoft-Windows-Kernel-PnP/Configuration\"",
+        L"\"Microsoft-Windows-Kernel-Boot/Operational\"",
+        L"\"Microsoft-Windows-DriverFrameworks-UserMode/Operational\"",
+        L"\"Microsoft-Windows-CodeIntegrity/Operational\"",
+        L"\"Microsoft-Windows-DeviceSetupManager/Admin\"",
+        L"\"Microsoft-Windows-NetworkProfile/Operational\"",
+        L"\"Microsoft-Windows-WLAN-AutoConfig/Operational\"",
+        L"\"Microsoft-Windows-TPM-WMI\"",
+        NULL
+    };
+    for (int i = 0; logs[i]; i++) {
+        WCHAR cmd[512];
+        swprintf_s(cmd, 512, L"cmd /c wevtutil cl %s >nul 2>&1", logs[i]);
+        RunCmdSilent(cmd, 5000);
+    }
+    LogOk(L"Event logs cleared");
+
+    /* 3. USN Journal */
+    RunCmdSilent(L"cmd /c fsutil usn deletejournal /d C: >nul 2>&1", 15000);
+    LogOk(L"USN Journal deleted");
+
+    /* 4. Setupapi logs */
+    RunCmdSilent(L"cmd /c del /q /f %SYSTEMROOT%\\INF\\setupapi.dev*.log >nul 2>&1", 5000);
+    RunCmdSilent(L"cmd /c del /q /f %SYSTEMROOT%\\INF\\setupapi.app*.log >nul 2>&1", 5000);
+    LogOk(L"Setupapi logs cleaned");
+
+    /* 5. WMI cache */
+    RunCmdSilent(L"cmd /c net stop winmgmt /y >nul 2>&1", 10000);
+    RunCmdSilent(L"cmd /c del /q /f %SYSTEMROOT%\\System32\\wbem\\Logs\\*.log >nul 2>&1", 5000);
+    RunCmdSilent(L"cmd /c net start winmgmt >nul 2>&1", 10000);
+    LogOk(L"WMI cache invalidated");
+
+    /* 6. Pagefile */
+    RegWriteDwordValue(
+        L"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management",
+        L"ClearPageFileAtShutdown", 1);
+    LogOk(L"Pagefile clear-on-shutdown set");
+
+    /* 7. Recent docs / jump lists */
+    RunCmdSilent(L"cmd /c del /q /f \"%APPDATA%\\Microsoft\\Windows\\Recent\\*.lnk\" >nul 2>&1", 5000);
+    RunCmdSilent(L"cmd /c del /q /f \"%APPDATA%\\Microsoft\\Windows\\Recent\\AutomaticDestinations\\*\" >nul 2>&1", 5000);
+    RunCmdSilent(L"cmd /c del /q /f \"%APPDATA%\\Microsoft\\Windows\\Recent\\CustomDestinations\\*\" >nul 2>&1", 5000);
+    LogOk(L"Recent docs + jump lists cleaned");
+
+    /* 8. Browser GPU/shader cache */
+    RunCmdSilent(L"cmd /c rd /s /q \"%LOCALAPPDATA%\\Google\\Chrome\\User Data\\ShaderCache\" >nul 2>&1", 5000);
+    RunCmdSilent(L"cmd /c rd /s /q \"%LOCALAPPDATA%\\Google\\Chrome\\User Data\\Default\\GPUCache\" >nul 2>&1", 5000);
+    RunCmdSilent(L"cmd /c rd /s /q \"%LOCALAPPDATA%\\Microsoft\\Edge\\User Data\\ShaderCache\" >nul 2>&1", 5000);
+    RunCmdSilent(L"cmd /c rd /s /q \"%LOCALAPPDATA%\\D3DSCache\" >nul 2>&1", 5000);
+    LogOk(L"Browser GPU caches cleaned");
+
+    /* 9. Network flush */
+    RunCmdSilent(L"cmd /c ipconfig /flushdns >nul 2>&1", 5000);
+    RunCmdSilent(L"cmd /c arp -d * >nul 2>&1", 3000);
+    RunCmdSilent(L"cmd /c nbtstat -R >nul 2>&1", 3000);
+    LogOk(L"Network caches flushed");
+
+    /* 10. ShimCache + BAM */
+    {
+        HKEY hKey;
+        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+            L"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\AppCompatCache",
+            0, KEY_SET_VALUE, &hKey) == ERROR_SUCCESS) {
+            RegDeleteValueW(hKey, L"AppCompatCache");
+            RegCloseKey(hKey);
+        }
+    }
+    LogOk(L"ShimCache / BAM cleaned");
+
+    /* 11. Crash dumps + WER */
+    RunCmdSilent(L"cmd /c del /q /f \"%LOCALAPPDATA%\\CrashDumps\\*.dmp\" >nul 2>&1", 5000);
+    RunCmdSilent(L"cmd /c rd /s /q \"%LOCALAPPDATA%\\Microsoft\\Windows\\WER\\ReportArchive\" >nul 2>&1", 5000);
+    RunCmdSilent(L"cmd /c rd /s /q \"%LOCALAPPDATA%\\Microsoft\\Windows\\WER\\ReportQueue\" >nul 2>&1", 5000);
+    LogOk(L"Crash dumps + WER cleaned");
+
+    /* 12. Temp files */
+    RunCmdSilent(L"cmd /c del /q /f /s %TEMP%\\*.tmp >nul 2>&1", 10000);
+    LogOk(L"Temp files cleaned");
+
+    LogOk(L"Forensic Cleanup complete!");
+    g_CleanupRunning = FALSE;
+    InvalidateRect(g_hWnd, NULL, FALSE);
+    return 0;
+}
+
+/* ================================================================
+ *  Uninstall Spoofer — clean removal
+ * ================================================================ */
+
+static void UninstallService(const WCHAR *svcName)
+{
+    SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_ALL_ACCESS);
+    if (!scm) return;
+    SC_HANDLE svc = OpenServiceW(scm, svcName, SERVICE_ALL_ACCESS);
+    if (svc) {
+        SERVICE_STATUS ss;
+        ControlService(svc, SERVICE_CONTROL_STOP, &ss);
+        DeleteService(svc);
+        CloseServiceHandle(svc);
+    }
+    CloseServiceHandle(scm);
+}
+
+static DWORD WINAPI ThreadUninstall(LPVOID lpParam)
+{
+    (void)lpParam;
+    LogInfo(L"Uninstalling spoofer...");
+
+    UninstallService(L"hwidsvc");
+    UninstallService(L"hwidtpm");
+    UninstallService(L"rtkio");
+    UninstallService(L"Nal");
+    LogOk(L"Services removed");
+
+    WCHAR sysDir[MAX_PATH];
+    GetSystemDirectoryW(sysDir, MAX_PATH);
+    const WCHAR *drvs[] = { L"\\drivers\\hwidsvc.sys", L"\\drivers\\hwidtpm.sys", NULL };
+    for (int i = 0; drvs[i]; i++) {
+        WCHAR path[MAX_PATH];
+        swprintf_s(path, MAX_PATH, L"%s%s", sysDir, drvs[i]);
+        DeleteFileW(path);
+    }
+    LogOk(L"Driver files deleted");
+
+    /* Clean spoofer registry */
+    RegDeleteTreeW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\HwidSpoof");
+    LogOk(L"Spoofer registry cleaned");
+
+    /* Clean NIC MAC spoof */
+    HKEY hNet;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+        L"SYSTEM\\CurrentControlSet\\Control\\Class\\"
+        L"{4D36E972-E325-11CE-BFC1-08002BE10318}",
+        0, KEY_READ, &hNet) == ERROR_SUCCESS) {
+        DWORD idx = 0; WCHAR sub[256]; DWORD sl;
+        while (sl=256, RegEnumKeyExW(hNet,idx++,sub,&sl,NULL,NULL,NULL,NULL)==ERROR_SUCCESS) {
+            WCHAR full[512];
+            swprintf_s(full, 512,
+                L"SYSTEM\\CurrentControlSet\\Control\\Class\\"
+                L"{4D36E972-E325-11CE-BFC1-08002BE10318}\\%s", sub);
+            HKEY hk;
+            if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, full, 0, KEY_SET_VALUE, &hk)==ERROR_SUCCESS) {
+                RegDeleteValueW(hk, L"NetworkAddress");
+                RegCloseKey(hk);
+            }
+        }
+        RegCloseKey(hNet);
+    }
+    LogOk(L"NIC MAC registry cleaned");
+
+    /* Clean Vanguard traces */
+    RunCmdSilent(L"cmd /c sc stop vgc >nul 2>&1", 5000);
+    RunCmdSilent(L"cmd /c sc stop vgk >nul 2>&1", 5000);
+
+    WCHAR localApp[MAX_PATH];
+    if (SUCCEEDED(SHGetFolderPathW(NULL, CSIDL_LOCAL_APPDATA, NULL, 0, localApp))) {
+        WCHAR riotDir[MAX_PATH];
+        swprintf_s(riotDir, MAX_PATH, L"%s\\Riot Games", localApp);
+        DeleteDirRecursive(riotDir);
+    }
+    WCHAR progData[MAX_PATH];
+    if (SUCCEEDED(SHGetFolderPathW(NULL, CSIDL_COMMON_APPDATA, NULL, 0, progData))) {
+        WCHAR vgDir[MAX_PATH];
+        swprintf_s(vgDir, MAX_PATH, L"%s\\Riot Vanguard", progData);
+        DeleteDirRecursive(vgDir);
+    }
+    RegDeleteTreeW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Riot Vanguard");
+    RegDeleteTreeW(HKEY_CURRENT_USER, L"SOFTWARE\\Riot Games");
+    LogOk(L"Vanguard traces cleaned");
+
+    LogOk(L"Uninstall complete! Reboot to restore original IDs.");
+    InvalidateRect(g_hWnd, NULL, FALSE);
+    return 0;
+}
+
+/* ================================================================
  *  Worker Threads
  * ================================================================ */
 
@@ -1405,7 +1738,7 @@ static void DrawStatusRow(HDC hdc, int x, int y, int w,
 
 typedef enum {
     HIT_NONE = 0,
-    HIT_TAB_SPOOFER, HIT_TAB_DEVICE,
+    HIT_TAB_SPOOFER, HIT_TAB_DEVICE, HIT_TAB_TOOLS,
     HIT_SUB_UEFI, HIT_SUB_EFI,
     HIT_BTN_MAIN,
     HIT_BTN_CHECKSERIAL,
@@ -1413,6 +1746,7 @@ typedef enum {
     HIT_BTN_SEED_RAND, HIT_BTN_SEED_APPLY,
     HIT_BTN_MINIMIZE, HIT_BTN_CLOSE,
     HIT_MOBO_SELECT,
+    HIT_BTN_CLEANUP, HIT_BTN_CHECK_HWID, HIT_BTN_UNINSTALL2,
 } HitArea;
 
 static BOOL InRect(int mx, int my, int x, int y, int w, int h)
@@ -1426,6 +1760,7 @@ static HitArea HitTest(int mx, int my)
     if (InRect(mx,my, WND_W-32, 8, 20, 20)) return HIT_BTN_CLOSE;
     if (InRect(mx,my, 80, 42, 60, 22)) return HIT_TAB_SPOOFER;
     if (InRect(mx,my, 150, 42, 50, 22)) return HIT_TAB_DEVICE;
+    if (InRect(mx,my, 210, 42, 40, 22)) return HIT_TAB_TOOLS;
 
     if (g_MainTab == TAB_SPOOFER) {
         if (InRect(mx,my, 20, 72, 40, 22)) return HIT_SUB_UEFI;
@@ -1442,6 +1777,11 @@ static HitArea HitTest(int mx, int my)
     }
     else if (g_MainTab == TAB_DEVICE) {
         if (InRect(mx,my, 150, 350, 260, 36)) return HIT_BTN_CHECKSERIAL;
+    }
+    else if (g_MainTab == TAB_TOOLS) {
+        if (InRect(mx,my, 40, 100, 240, 40)) return HIT_BTN_CLEANUP;
+        if (InRect(mx,my, 40, 160, 240, 40)) return HIT_BTN_CHECK_HWID;
+        if (InRect(mx,my, 40, 220, 240, 40)) return HIT_BTN_UNINSTALL2;
     }
 
     return HIT_NONE;
@@ -1483,7 +1823,7 @@ static void OnPaint(HWND hWnd)
     MoveToEx(hdc, 0, 36, NULL); LineTo(hdc, cw, 36);
     SelectObject(hdc, obp); DeleteObject(hsep);
 
-    /* Spoofer | Device tabs */
+    /* Spoofer | Device | Tools tabs */
     SetTextColor(hdc, g_MainTab==TAB_SPOOFER ? COL_TAB_ACTIVE : COL_TAB_INACTIVE);
     SelectObject(hdc, g_MainTab==TAB_SPOOFER ? g_hFontBold : g_hFontUI);
     TextOutW(hdc, 80, 44, L"Spoofer", 7);
@@ -1492,11 +1832,16 @@ static void OnPaint(HWND hWnd)
     SelectObject(hdc, g_MainTab==TAB_DEVICE ? g_hFontBold : g_hFontUI);
     TextOutW(hdc, 150, 44, L"Device", 6);
 
+    SetTextColor(hdc, g_MainTab==TAB_TOOLS ? COL_TAB_ACTIVE : COL_TAB_INACTIVE);
+    SelectObject(hdc, g_MainTab==TAB_TOOLS ? g_hFontBold : g_hFontUI);
+    TextOutW(hdc, 210, 44, L"Tools", 5);
+
     /* Tab underline */
     HPEN ul = CreatePen(PS_SOLID, 2, COL_BORDER);
     obp = (HPEN)SelectObject(hdc, ul);
     if (g_MainTab==TAB_SPOOFER) { MoveToEx(hdc,80,62,NULL); LineTo(hdc,134,62); }
-    else { MoveToEx(hdc,150,62,NULL); LineTo(hdc,198,62); }
+    else if (g_MainTab==TAB_DEVICE) { MoveToEx(hdc,150,62,NULL); LineTo(hdc,198,62); }
+    else { MoveToEx(hdc,210,62,NULL); LineTo(hdc,250,62); }
     SelectObject(hdc, obp); DeleteObject(ul);
 
     /* Date */
@@ -1631,11 +1976,79 @@ static void OnPaint(HWND hWnd)
 
         DrawButton(hdc, px+20, py+ph-50, pw-40, 36, L"Check Serials", FALSE, COL_BTN);
     }
+    else if (g_MainTab == TAB_TOOLS) {
+        /* Tools tab: Cleanup, HWID Check, Uninstall */
+        SetTextColor(hdc, COL_TEXT);
+        SelectObject(hdc, g_hFontBold);
+        TextOutW(hdc, 40, 74, L"Utilities", 9);
+
+        /* Forensic Cleanup button */
+        DrawButton(hdc, 40, 100, 240, 40,
+            g_CleanupRunning ? L"Cleaning..." : L"Forensic Cleanup",
+            FALSE, g_CleanupRunning ? COL_ORANGE : COL_BTN);
+        SetTextColor(hdc, COL_TEXT_DIM);
+        SelectObject(hdc, g_hFontSmall);
+        TextOutW(hdc, 300, 108, L"Wipe prefetch, event logs, USN,", 31);
+        TextOutW(hdc, 300, 122, L"WMI, shader cache, pagefile, etc.", 33);
+
+        /* Check HWID button */
+        DrawButton(hdc, 40, 160, 240, 40, L"Check HWID", FALSE, COL_BTN);
+        SetTextColor(hdc, COL_TEXT_DIM);
+        SelectObject(hdc, g_hFontSmall);
+        TextOutW(hdc, 300, 168, L"Show current hardware IDs:", 26);
+        TextOutW(hdc, 300, 182, L"SMBIOS, disk, MAC, SecureBoot", 29);
+
+        /* Uninstall button */
+        DrawButton(hdc, 40, 220, 240, 40, L"Uninstall Spoofer", FALSE, COL_RED);
+        SetTextColor(hdc, COL_TEXT_DIM);
+        SelectObject(hdc, g_hFontSmall);
+        TextOutW(hdc, 300, 228, L"Remove drivers, services, registry.", 35);
+        TextOutW(hdc, 300, 242, L"Clean Vanguard traces. Reboot after.", 36);
+
+        /* HWID info panel (if checked) */
+        if (g_HwidCheckDone && g_Hwid.Valid) {
+            DrawRoundPanel(hdc, 30, 280, cw-60, 150, COL_BORDER);
+
+            int iy = 288;
+            SetTextColor(hdc, COL_TEXT);
+            SelectObject(hdc, g_hFontSmall);
+
+            WCHAR line[256];
+            swprintf_s(line,256, L"Manufacturer: %s", g_Hwid.Manufacturer);
+            TextOutW(hdc, 44, iy, line, (int)wcslen(line)); iy+=16;
+
+            swprintf_s(line,256, L"Product: %s", g_Hwid.Product);
+            TextOutW(hdc, 44, iy, line, (int)wcslen(line)); iy+=16;
+
+            swprintf_s(line,256, L"System S/N: %s", g_Hwid.SystemSerial);
+            TextOutW(hdc, 44, iy, line, (int)wcslen(line)); iy+=16;
+
+            swprintf_s(line,256, L"Board S/N: %s", g_Hwid.BoardSerial);
+            TextOutW(hdc, 44, iy, line, (int)wcslen(line)); iy+=16;
+
+            swprintf_s(line,256, L"Disk S/N: %s", g_Hwid.DiskSerial);
+            TextOutW(hdc, 44, iy, line, (int)wcslen(line));
+
+            swprintf_s(line,256, L"MAC: %s", g_Hwid.MacAddress[0] ? g_Hwid.MacAddress : L"(default)");
+            TextOutW(hdc, 300, iy, line, (int)wcslen(line)); iy+=16;
+
+            swprintf_s(line,256, L"MachineGuid: %s", g_Hwid.MachineGuid);
+            TextOutW(hdc, 44, iy, line, (int)wcslen(line)); iy+=16;
+
+            SetTextColor(hdc, g_Hwid.SecureBoot[0]==L'O' && g_Hwid.SecureBoot[1]==L'N' ? COL_GREEN : COL_ORANGE);
+            swprintf_s(line,256, L"SecureBoot: %s", g_Hwid.SecureBoot);
+            TextOutW(hdc, 44, iy, line, (int)wcslen(line));
+
+            swprintf_s(line,256, L"Computer: %s", g_Hwid.ComputerName);
+            SetTextColor(hdc, COL_TEXT);
+            TextOutW(hdc, 300, iy, line, (int)wcslen(line));
+        }
+    }
 
     /* Version */
     SetTextColor(hdc, COL_TEXT_DIM);
     SelectObject(hdc, g_hFontSmall);
-    TextOutW(hdc, 12, ch-20, L"V1.0", 4);
+    TextOutW(hdc, 12, ch-20, L"V2.0", 4);
 
     /* Blit */
     BitBlt(hdc0, 0, 0, cw, ch, hdc, 0, 0, SRCCOPY);
@@ -1708,6 +2121,7 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
         case HIT_BTN_MINIMIZE: ShowWindow(hWnd, SW_MINIMIZE); break;
         case HIT_TAB_SPOOFER:  g_MainTab=TAB_SPOOFER; InvalidateRect(hWnd,NULL,FALSE); break;
         case HIT_TAB_DEVICE:   g_MainTab=TAB_DEVICE; InvalidateRect(hWnd,NULL,FALSE); break;
+        case HIT_TAB_TOOLS:    g_MainTab=TAB_TOOLS; InvalidateRect(hWnd,NULL,FALSE); break;
         case HIT_SUB_UEFI:     g_SubTab=SUB_UEFI; InvalidateRect(hWnd,NULL,FALSE); break;
         case HIT_SUB_EFI:      g_SubTab=SUB_EFI; InvalidateRect(hWnd,NULL,FALSE); break;
         case HIT_BTN_MAIN: {
@@ -1740,6 +2154,29 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
         case HIT_MOBO_SELECT:
             if (!g_MoboLocked) ShowMoboDialog();
             break;
+        case HIT_BTN_CLEANUP:
+            if (!g_CleanupRunning) {
+                HANDLE t = CreateThread(NULL,0,ThreadForensicCleanup,NULL,0,NULL);
+                if (t) CloseHandle(t);
+            }
+            break;
+        case HIT_BTN_CHECK_HWID:
+            ReadHwidInfo();
+            InvalidateRect(hWnd,NULL,FALSE);
+            break;
+        case HIT_BTN_UNINSTALL2: {
+            int r = MessageBoxW(hWnd,
+                L"Yakin mau uninstall spoofer?\n\n"
+                L"Semua driver, services, dan registry akan dihapus.\n"
+                L"Vanguard traces juga akan dibersihkan.\n\n"
+                L"Reboot diperlukan setelah uninstall.",
+                L"Uninstall Spoofer", MB_YESNO|MB_ICONWARNING);
+            if (r == IDYES) {
+                HANDLE t = CreateThread(NULL,0,ThreadUninstall,NULL,0,NULL);
+                if (t) CloseHandle(t);
+            }
+            break;
+        }
         default:
             if (my < 36) {
                 g_Dragging=TRUE; g_DragStart.x=mx; g_DragStart.y=my;

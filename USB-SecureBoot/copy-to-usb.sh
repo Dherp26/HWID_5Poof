@@ -98,6 +98,12 @@ for vuln in rtkiow10x64.sys iqvw64e.sys sawaf64e.sys; do
     done
 done
 
+# BYOVD driver from repo drivers/ folder
+if [ -f "$BUILD_DIR/drivers/rtkiow10x64.sys" ]; then
+    cp "$BUILD_DIR/drivers/rtkiow10x64.sys" "$USB/tools/rtkiow10x64.sys"
+    echo "[DONE] tools/rtkiow10x64.sys (from repo drivers/)"
+fi
+
 for bat in CHECK-HWID.bat INSTALL.bat UNINSTALL.bat RESET.bat LOAD.bat LAUNCH.bat; do
     for src in "$DL_DIR/$bat" "$BUILD_DIR/$bat" "$SCRIPT_DIR/$bat"; do
         if [ -f "$src" ]; then
@@ -106,6 +112,17 @@ for bat in CHECK-HWID.bat INSTALL.bat UNINSTALL.bat RESET.bat LOAD.bat LAUNCH.ba
             break
         fi
     done
+done
+
+# Capture tools
+echo ""
+echo "--- Capture Tools ---"
+TOOLS_DIR="$REPO_DIR/tools"
+for script in capture-urls.bat capture-urls.ps1 _tcp_monitor.bat; do
+    if [ -f "$TOOLS_DIR/$script" ]; then
+        cp "$TOOLS_DIR/$script" "$USB/tools/$script"
+        echo "[DONE] tools/$script"
+    fi
 done
 
 # ====== Summary ======

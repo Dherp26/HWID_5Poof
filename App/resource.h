@@ -10,8 +10,9 @@
 /* Menu / control IDs */
 #define IDC_TAB_SPOOFER     1001
 #define IDC_TAB_DEVICE      1002
-#define IDC_SUBTAB_UEFI     1003
-#define IDC_SUBTAB_EFI      1004
+#define IDC_TAB_TOOLS       1003
+#define IDC_SUBTAB_UEFI     1004
+#define IDC_SUBTAB_EFI      1005
 #define IDC_BTN_TPMSPOOF    1010
 #define IDC_BTN_PERMSPOOF   1011
 #define IDC_BTN_CHECKSERIAL 1012
@@ -24,6 +25,13 @@
 #define IDC_TOGGLE_ETH      1020
 #define IDC_TOGGLE_GPU      1021
 #define IDC_EDIT_SEED       1030
+
+/* Tools tab buttons */
+#define IDC_BTN_CLEANUP     1040
+#define IDC_BTN_EFI_SETUP   1041
+#define IDC_BTN_CHECK_HWID  1042
+#define IDC_BTN_UNINSTALL2  1043
+#define IDC_BTN_GENKEY      1044
 
 /* Motherboard dialog */
 #define IDD_MOBO_DIALOG     2000

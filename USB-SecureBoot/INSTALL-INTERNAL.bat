@@ -130,7 +130,7 @@ echo.
 echo    Boot chain (tiap boot, otomatis):
 echo      Firmware
 echo       -^> PreLoader (bootmgfw.efi, MS-signed)
-echo       -^> loader.efi (HWID Spoofer)
+echo       -^> loader.efi (HWskID Spoofer)
 echo       -^> bootmgfw_original.efi (Windows)
 echo.
 echo    Secure Boot tetap ON!
