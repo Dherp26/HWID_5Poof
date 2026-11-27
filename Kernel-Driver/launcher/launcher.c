@@ -396,20 +396,75 @@ static ULONG_PTR g_DTB = 0;
 static ULONG_PTR FindDTB(void)
 {
     UCHAR buf[0x1000];
-    for (ULONG_PTR addr = 0x100000; addr < 0x2000000; addr += 0x1000) {
-        if (!PhysRead(addr, buf, 0x1000)) continue;
-        for (ULONG off = 0; off < 0x1000 - 0x200; off += 8) {
-            ULONG_PTR c = *(PULONG_PTR)(buf + off + 0x28);
-            if (!c || (c & 0xFFF) || c > 0x100000000ULL) continue;
-            UCHAR pml4[0x1000];
-            if (!PhysRead(c, pml4, 0x1000)) continue;
-            for (int i = 256; i < 512; i++) {
-                ULONG_PTR e = ((PULONG_PTR)pml4)[i];
-                if ((e & 0x000FFFFFFFFFF000ULL) == c && (e & 1))
-                    return c;
+
+    /* Scan physical memory in multiple ranges.
+       Windows 11 24H2+ may place EPROCESS higher than 32MB. */
+    static const struct { ULONG_PTR start; ULONG_PTR end; } ranges[] = {
+        { 0x100000,   0x2000000  },  /* 1MB - 32MB  (classic) */
+        { 0x2000000,  0x8000000  },  /* 32MB - 128MB */
+        { 0x8000000,  0x20000000 },  /* 128MB - 512MB */
+    };
+
+    for (int r = 0; r < 3; r++) {
+        LogInfo("DTB scan range %d: 0x%llX - 0x%llX",
+            r + 1, ranges[r].start, ranges[r].end);
+
+        for (ULONG_PTR addr = ranges[r].start; addr < ranges[r].end; addr += 0x1000) {
+            if (!PhysRead(addr, buf, 0x1000)) continue;
+
+            /* Look for EPROCESS.DirectoryTableBase at multiple offsets.
+               Offset 0x28 is standard, but some builds use 0x28 or vary. */
+            static const ULONG dtbOffsets[] = { 0x28 };
+
+            for (int d = 0; d < 1; d++) {
+                for (ULONG off = 0; off < 0x1000 - 0x200; off += 8) {
+                    if (off + dtbOffsets[d] + 8 > 0x1000) continue;
+                    ULONG_PTR c = *(PULONG_PTR)(buf + off + dtbOffsets[d]);
+                    if (!c || (c & 0xFFF) || c > 0x800000000ULL) continue;
+
+                    UCHAR pml4[0x1000];
+                    if (!PhysRead(c, pml4, 0x1000)) continue;
+
+                    /* Check for self-referencing PML4 entry in kernel half */
+                    for (int i = 256; i < 512; i++) {
+                        ULONG_PTR e = ((PULONG_PTR)pml4)[i];
+                        if ((e & 0x000FFFFFFFFFF000ULL) == c && (e & 1)) {
+                            LogOk("DTB found: 0x%llX (range %d, phys 0x%llX+0x%X)",
+                                c, r + 1, addr, off);
+                            return c;
+                        }
+                    }
+                }
             }
         }
     }
+
+    /* Fallback: try to read CR3 from low-memory KPCR area */
+    LogWarn("PML4 self-ref scan failed, trying KPCR fallback...");
+    for (ULONG_PTR addr = 0x1000; addr < 0x100000; addr += 0x1000) {
+        if (!PhysRead(addr, buf, 0x1000)) continue;
+        for (ULONG off = 0; off < 0x1000 - 8; off += 8) {
+            ULONG_PTR c = *(PULONG_PTR)(buf + off);
+            if (!c || (c & 0xFFF) || c > 0x800000000ULL) continue;
+            UCHAR pml4[0x1000];
+            if (!PhysRead(c, pml4, 0x1000)) continue;
+            int valid = 0;
+            for (int i = 256; i < 512; i++) {
+                ULONG_PTR e = ((PULONG_PTR)pml4)[i];
+                if (e & 1) valid++;
+            }
+            if (valid > 20) {
+                for (int i = 256; i < 512; i++) {
+                    ULONG_PTR e = ((PULONG_PTR)pml4)[i];
+                    if ((e & 0x000FFFFFFFFFF000ULL) == c && (e & 1)) {
+                        LogOk("DTB found via KPCR fallback: 0x%llX", c);
+                        return c;
+                    }
+                }
+            }
+        }
+    }
+
     return 0;
 }
 
