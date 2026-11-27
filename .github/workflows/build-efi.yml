@@ -51,9 +51,16 @@ jobs:
           CRT="${{ steps.paths.outputs.crt }}"
           LIBDIR="${{ steps.paths.outputs.libdir }}"
 
-          CFLAGS="-std=c11 -DGNU_EFI_USE_MS_ABI -fno-stack-protector -fpic -fshort-wchar -mno-red-zone -Wall -O2 -I$INCDIR -I$INCX64 -I$INCDIR/protocol"
+          CFLAGS="-std=c11 -DGNU_EFI_USE_MS_ABI -fno-stack-protector -fpic -fshort-wchar -mno-red-zone -Wall -Wno-discarded-qualifiers -O2 -I$INCDIR -I$INCX64 -I$INCDIR/protocol"
+
+          echo "LDS=$LDS CRT=$CRT LIBDIR=$LIBDIR"
+          echo "objcopy targets:"
+          objcopy --info 2>/dev/null | grep -i efi || echo "(no efi targets listed)"
+          echo "ld version:"
+          ld --version | head -1
 
           # === hwid_rt.efi (Runtime Driver) ===
+          echo ""
           echo "=== Building hwid_rt.efi ==="
           RT_SRCS="src/main.c src/runtime.c src/efivar.c src/finder.c src/patch.c src/smbios.c src/nic.c src/disk.c src/tpm.c src/wbcl.c src/hooks.c src/hob.c src/utils.c"
 
@@ -62,9 +69,13 @@ jobs:
             gcc $CFLAGS -c "$f" -o "$obj"
           done
 
-          ld -nostdlib -znocombreloc -T "$LDS" -shared -Bsymbolic \
+          # Link with explicit ELF format
+          ld -m elf_x86_64 -nostdlib -znocombreloc -T "$LDS" -shared -Bsymbolic \
             "$CRT" build/*_rt.o -L"$LIBDIR" -lefi -lgnuefi \
             -o build/hwid_rt.so
+
+          echo "hwid_rt.so format:"
+          file build/hwid_rt.so
 
           objcopy -j .text -j .sdata -j .data -j .rodata -j .dynamic -j .dynsym \
             -j .rel -j .rela -j .reloc \
@@ -73,10 +84,11 @@ jobs:
           echo "hwid_rt.efi: $(stat -c%s build/hwid_rt.efi) bytes"
 
           # === loader.efi (Boot Application) ===
+          echo ""
           echo "=== Building loader.efi ==="
           gcc $CFLAGS -c src/loader.c -o build/loader.o
 
-          ld -nostdlib -znocombreloc -T "$LDS" -shared -Bsymbolic \
+          ld -m elf_x86_64 -nostdlib -znocombreloc -T "$LDS" -shared -Bsymbolic \
             "$CRT" build/loader.o -L"$LIBDIR" -lefi -lgnuefi \
             -o build/loader.so
 
