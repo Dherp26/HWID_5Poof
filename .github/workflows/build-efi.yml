@@ -4,6 +4,7 @@ on:
   push:
     paths:
       - 'EFI-Spoofer/**'
+      - '.github/workflows/build-efi.yml'
   workflow_dispatch:
 
 permissions:
@@ -20,32 +21,97 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y gnu-efi
 
-      - name: Build EFI binaries
+      - name: Find gnu-efi paths
+        id: paths
+        run: |
+          # Find the linker script and CRT
+          LDS=$(find /usr/lib -name "elf_x86_64_efi.lds" 2>/dev/null | head -1)
+          CRT=$(find /usr/lib -name "crt0-efi-x86_64.o" 2>/dev/null | head -1)
+          LIBEFI=$(find /usr/lib -name "libefi.a" 2>/dev/null | head -1)
+          LIBGNUEFI=$(find /usr/lib -name "libgnuefi.a" 2>/dev/null | head -1)
+          LIBDIR=$(dirname "$LIBEFI")
+
+          echo "LDS=$LDS"
+          echo "CRT=$CRT"
+          echo "LIBDIR=$LIBDIR"
+
+          echo "lds=$LDS" >> $GITHUB_OUTPUT
+          echo "crt=$CRT" >> $GITHUB_OUTPUT
+          echo "libdir=$LIBDIR" >> $GITHUB_OUTPUT
+
+      - name: Build EFI binaries (direct compile)
         working-directory: EFI-Spoofer
         run: |
-          mkdir -p build && cd build
-          cmake ..
-          make -j$(nproc) 2>&1 || true
+          set -e
+          mkdir -p build
 
-          echo "=== Build results ==="
-          for f in hwid_rt.efi loader.efi hwid.efi; do
-            if [ -f "$f" ]; then
-              sz=$(stat -c%s "$f")
-              echo "$f: $sz bytes"
-            else
-              echo "$f: NOT FOUND"
-            fi
+          INCDIR="/usr/include/efi"
+          INCX64="/usr/include/efi/x86_64"
+          LDS="${{ steps.paths.outputs.lds }}"
+          CRT="${{ steps.paths.outputs.crt }}"
+          LIBDIR="${{ steps.paths.outputs.libdir }}"
+
+          CFLAGS="-std=c11 -DGNU_EFI_USE_MS_ABI -fno-stack-protector -fpic -fshort-wchar -mno-red-zone -Wall -O2 -I$INCDIR -I$INCX64 -I$INCDIR/protocol"
+
+          # === hwid_rt.efi (Runtime Driver) ===
+          echo "=== Building hwid_rt.efi ==="
+          RT_SRCS="src/main.c src/runtime.c src/efivar.c src/finder.c src/patch.c src/smbios.c src/nic.c src/disk.c src/tpm.c src/wbcl.c src/hooks.c src/hob.c src/utils.c"
+
+          for f in $RT_SRCS; do
+            obj="build/$(basename $f .c)_rt.o"
+            gcc $CFLAGS -c "$f" -o "$obj"
           done
+
+          ld -nostdlib -znocombreloc -T "$LDS" -shared -Bsymbolic \
+            "$CRT" build/*_rt.o -L"$LIBDIR" -lefi -lgnuefi \
+            -o build/hwid_rt.so
+
+          objcopy -j .text -j .sdata -j .data -j .rodata -j .dynamic -j .dynsym \
+            -j .rel -j .rela -j .reloc \
+            --target=efi-rtdrv-x86_64 build/hwid_rt.so build/hwid_rt.efi
+
+          echo "hwid_rt.efi: $(stat -c%s build/hwid_rt.efi) bytes"
+
+          # === loader.efi (Boot Application) ===
+          echo "=== Building loader.efi ==="
+          gcc $CFLAGS -c src/loader.c -o build/loader.o
+
+          ld -nostdlib -znocombreloc -T "$LDS" -shared -Bsymbolic \
+            "$CRT" build/loader.o -L"$LIBDIR" -lefi -lgnuefi \
+            -o build/loader.so
+
+          objcopy -j .text -j .sdata -j .data -j .rodata -j .dynamic -j .dynsym \
+            -j .rel -j .rela -j .reloc \
+            --target=efi-app-x86_64 build/loader.so build/loader.efi
+
+          echo "loader.efi: $(stat -c%s build/loader.efi) bytes"
+
+          echo ""
+          echo "=== Build results ==="
+          ls -lh build/*.efi
+
+      - name: Verify manufacturer fix
+        working-directory: EFI-Spoofer
+        run: |
+          # Verify that the source code keeps manufacturer
+          echo "=== Checking patch.c for manufacturer handling ==="
+          grep -n "Manufacturer" src/patch.c
+          echo ""
+          # Make sure SpoofString on Manufacturer is NOT present
+          if grep -q "SpoofString.*Manufacturer" src/patch.c; then
+            echo "ERROR: patch.c still randomizes manufacturer!"
+            exit 1
+          else
+            echo "OK: manufacturer is NOT randomized in source"
+          fi
 
       - name: Package release
         working-directory: EFI-Spoofer
         run: |
           mkdir -p release
-          cp build/hwid_rt.efi release/ 2>/dev/null || true
-          cp build/loader.efi release/ 2>/dev/null || true
-          cp build/hwid.efi release/ 2>/dev/null || true
+          cp build/hwid_rt.efi release/
+          cp build/loader.efi release/
 
-          # Include PreLoader and HashTool from USB-SecureBoot
           cp ../USB-SecureBoot/PreLoader.efi release/ 2>/dev/null || true
           cp ../USB-SecureBoot/HashTool.efi release/ 2>/dev/null || true
 
@@ -64,9 +130,8 @@ jobs:
             Commit: ${{ github.sha }}
 
             **Files:**
-            - `hwid_rt.efi` — EFI Runtime Driver (patches SMBIOS, NIC, TPM, SecureBoot)
+            - `hwid_rt.efi` — EFI Runtime Driver (SMBIOS manufacturer KEPT as LENOVO)
             - `loader.efi` — Boot loader (loads hwid_rt.efi, chains Windows)
-            - `hwid.efi` — Legacy single-file version
             - `PreLoader.efi` — Microsoft-signed shim (for SecureBoot)
             - `HashTool.efi` — Hash enrollment tool
 
