@@ -62,6 +62,34 @@
 
 #pragma warning(disable: 4996)
 
+/* ntddk.h doesn't expose these — declare manually */
+typedef struct _FILE_DIRECTORY_INFORMATION {
+    ULONG NextEntryOffset;
+    ULONG FileIndex;
+    LARGE_INTEGER CreationTime;
+    LARGE_INTEGER LastAccessTime;
+    LARGE_INTEGER LastWriteTime;
+    LARGE_INTEGER ChangeTime;
+    LARGE_INTEGER EndOfFile;
+    LARGE_INTEGER AllocationSize;
+    ULONG FileAttributes;
+    ULONG FileNameLength;
+    WCHAR FileName[1];
+} FILE_DIRECTORY_INFORMATION, *PFILE_DIRECTORY_INFORMATION;
+
+NTSYSAPI NTSTATUS NTAPI ZwQueryDirectoryFile(
+    HANDLE FileHandle,
+    HANDLE Event,
+    PIO_APC_ROUTINE ApcRoutine,
+    PVOID ApcContext,
+    PIO_STATUS_BLOCK IoStatusBlock,
+    PVOID FileInformation,
+    ULONG Length,
+    FILE_INFORMATION_CLASS FileInformationClass,
+    BOOLEAN ReturnSingleEntry,
+    PUNICODE_STRING FileName,
+    BOOLEAN RestartScan);
+
 /* ================================================================
  *  Definitions
  * ================================================================ */
@@ -1020,6 +1048,20 @@ static void GenerateFakeTpmIds(void)
    header fields: type(2)+nameAlg(2)+objectAttributes(4)+authPolicy(2+N)+
    parameters(symmetric(6)+scheme(4)+keyBits(2)+exponent(4))+unique.size(2)
    = at least ~26 bytes before the modulus data. */
+
+static UINT32 SwapU32(UINT32 v)
+{
+    return ((v >> 24) & 0xFF) |
+           ((v >> 8)  & 0xFF00) |
+           ((v << 8)  & 0xFF0000) |
+           ((v << 24) & 0xFF000000);
+}
+
+static UINT16 SwapU16(UINT16 v)
+{
+    return (UINT16)(((v >> 8) & 0xFF) | ((v << 8) & 0xFF00));
+}
+
 static void SpoofTpmReadPublic(PUCHAR outBuf, ULONG outLen)
 {
     if (outLen < 40) return;
@@ -1068,19 +1110,6 @@ static void SpoofTpmCapability(PUCHAR outBuf, ULONG outLen)
  *  intercept TPM2_CC_PCR_READ commands and return a fake PCR7
  *  digest that matches a SecureBoot=1 boot chain.
  * ================================================================ */
-
-static UINT32 SwapU32(UINT32 v)
-{
-    return ((v >> 24) & 0xFF) |
-           ((v >> 8)  & 0xFF00) |
-           ((v << 8)  & 0xFF0000) |
-           ((v << 24) & 0xFF000000);
-}
-
-static UINT16 SwapU16(UINT16 v)
-{
-    return (UINT16)(((v >> 8) & 0xFF) | ((v << 8) & 0xFF00));
-}
 
 static NTSTATUS NTAPI TbsCompletionRoutine(
     PDEVICE_OBJECT DeviceObject,
