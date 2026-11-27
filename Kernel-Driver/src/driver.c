@@ -1,7 +1,7 @@
 /*
- * HWID Spoofer Kernel Driver v5 — Boot Driver Edition
+ * HWID Spoofer Kernel Driver v7 — Boot Driver Edition
  *
- * 8-phase boot-start driver that hooks disk.sys, tbs.sys, tpm.sys,
+ * 12-phase boot-start driver that hooks disk.sys, tbs.sys, tpm.sys,
  * ndis.sys, and NtQuerySystemInformation to intercept all hardware
  * identity queries at kernel level. Loads before Vanguard/vgk.sys.
  *
@@ -11,17 +11,24 @@
  *   - TPM PCR values via direct device (IRP hook on tpm.sys)
  *   - NIC MAC address (NDIS hook + registry)
  *   - Raw SMBIOS queries (NtQuerySystemInformation class 76)
+ *   - SMBIOS Type1/2/3 serial + UUID (registry at SYSTEM_START)
+ *   - SMBIOS Type4 processor serial (NtQSI buffer patch)
+ *   - SMBIOS Type17 RAM serial + part number (NtQSI buffer patch)
  *   - SecureBoot info queries (NtQuerySystemInformation class 145/184)
  *   - Kernel SeSecureBootEnabled global (ntoskrnl memory patch)
- *   - ACPI MSDM/SLIC firmware table nuke
- *   - SMBIOS Type1/2/3 + UUID (registry at SYSTEM_START)
- *   - BIOS description keys (registry)
+ *   - ACPI MSDM/SLIC firmware table nuke (registry + NtQSI filter)
+ *   - NtQSI ACPI provider filter (blocks MSDM/SLIC reads)
+ *   - Monitor EDID serial + serial string descriptor (registry patch)
+ *   - GPU adapter info (DriverDesc + HardwareInformation.* registry)
  *   - Machine GUID, HW Profile GUID (registry)
- *   - Computer Name (registry)
- *   - Windows Product ID + Install Date (registry)
+ *   - Computer Name + Hostname in Tcpip/DNS (registry)
+ *   - Windows Product ID + Install Date + BuildGUID (registry)
  *   - Volume serial (VBR direct write)
- *   - GPU adapter description (registry)
  *   - SecureBoot registry state
+ *   - Bluetooth MAC address (registry)
+ *   - USB/PnP device serial numbers (registry enumeration)
+ *   - Windows telemetry SQM MachineId (registry)
+ *   - DigitalProductId binary blob (registry)
  *
  * Seed system: reads 32-byte PRNG seed from registry for consistent
  *              serials across reboots (written by launcher.exe).
@@ -550,6 +557,17 @@ static void SpoofSmbiosBuffer(PUCHAR data, ULONG totalSize)
                 spoofIdx[numSpoof++] = data[offset + 0x07];
             }
             break;
+        case 4: /* Processor — spoof serial number (offset 0x20) */
+            if (hdrLen >= 0x21) {
+                spoofIdx[numSpoof++] = data[offset + 0x20];
+            }
+            break;
+        case 17: /* Memory Device — spoof serial (0x18) + part number (0x1A) */
+            if (hdrLen >= 0x1B) {
+                spoofIdx[numSpoof++] = data[offset + 0x18];
+                spoofIdx[numSpoof++] = data[offset + 0x1A];
+            }
+            break;
         }
 
         if (spoofUuid && offset + 0x08 + 16 <= end) {
@@ -734,7 +752,12 @@ static void SpoofStorageDescriptor(PVOID Buffer, ULONG Length)
         PCHAR vendor = (PCHAR)Buffer + desc->VendorIdOffset;
         ULONG vLen = 0;
         while (desc->VendorIdOffset + vLen < Length && vendor[vLen]) vLen++;
-        if (vLen > 0) SpoofAscii(vendor, vLen, "SPOOFED ", 8);
+        if (vLen > 0) {
+            static const CHAR *vendors[] = {
+                "NVMe    ", "ATA     ", "SCSI    ", "SanDisk ", "WDC     "
+            };
+            SpoofAscii(vendor, vLen, vendors[RngNext() % 5], 8);
+        }
     }
 }
 
@@ -1401,6 +1424,37 @@ static NTSTATUS NTAPI HookedNtQuerySystemInformation(
                     DbgPrint("[HWID] NtQSI class 76 RSMB intercepted — spoofed %u bytes\n", copySize);
                 }
             }
+
+            /* ACPI provider — block MSDM and SLIC firmware table reads */
+            if (info->ProviderSignature == 'ACPI' || info->ProviderSignature == 0x41435049) {
+                if (info->Action == 0 && info->TableBufferLength >= 4) {
+                    /* Enumerate: filter MSDM/SLIC from table ID list */
+                    PULONG tbl = (PULONG)info->TableBuffer;
+                    ULONG cnt = info->TableBufferLength / sizeof(ULONG);
+                    ULONG wi = 0, ri;
+                    for (ri = 0; ri < cnt; ri++) {
+                        if (tbl[ri] != 'MSDM' && tbl[ri] != 0x4D53444D &&
+                            tbl[ri] != 'SLIC' && tbl[ri] != 0x534C4943) {
+                            tbl[wi++] = tbl[ri];
+                        }
+                    }
+                    for (ri = wi; ri < cnt; ri++) tbl[ri] = 0;
+                    if (wi < cnt) {
+                        if (ReturnLength)
+                            *ReturnLength = (ULONG)(sizeof(HWID_FW_TABLE_INFO) - 1 +
+                                wi * sizeof(ULONG));
+                        DbgPrint("[HWID] NtQSI ACPI enumerate — MSDM/SLIC filtered\n");
+                    }
+                }
+                else if (info->Action == 1 &&
+                    (info->TableID == 'MSDM' || info->TableID == 0x4D53444D ||
+                     info->TableID == 'SLIC' || info->TableID == 0x534C4943)) {
+                    st = STATUS_NOT_FOUND;
+                    DbgPrint("[HWID] NtQSI ACPI get — blocked %c%c%c%c table\n",
+                        (char)(info->TableID >> 24), (char)(info->TableID >> 16),
+                        (char)(info->TableID >> 8), (char)info->TableID);
+                }
+            }
         } __except(EXCEPTION_EXECUTE_HANDLER) {
             /* ignore */
         }
@@ -1632,7 +1686,312 @@ static void ApplyMachineIds(void)
     RegWriteStr(&winPath, L"ProductId", g_Config.ProductId);
     RegWriteDword(&winPath, L"InstallDate", g_Config.InstallDate);
 
-    DbgPrint("[HWID] Machine IDs patched\n");
+    /* Hostname in Tcpip/Parameters — Vanguard reads this separately */
+    UNICODE_STRING tcpPath = RTL_CONSTANT_STRING(
+        L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet"
+        L"\\Services\\Tcpip\\Parameters");
+    CHAR hostAnsi[16];
+    ULONG h;
+    for (h = 0; h < 15 && g_Config.ComputerName[h]; h++)
+        hostAnsi[h] = (CHAR)g_Config.ComputerName[h];
+    hostAnsi[h] = '\0';
+    RegWriteStr(&tcpPath, L"Hostname", g_Config.ComputerName);
+    RegWriteStr(&tcpPath, L"NV Hostname", g_Config.ComputerName);
+
+    /* DNS hostname */
+    UNICODE_STRING dnsPath = RTL_CONSTANT_STRING(
+        L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet"
+        L"\\Services\\Tcpip\\Parameters");
+    RegWriteStr(&dnsPath, L"Domain", L"");
+
+    /* Environment COMPUTERNAME */
+    UNICODE_STRING envPath = RTL_CONSTANT_STRING(
+        L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet"
+        L"\\Control\\Session Manager\\Environment");
+    RegWriteStr(&envPath, L"COMPUTERNAME", g_Config.ComputerName);
+
+    /* BuildGUID — unique per Windows installation */
+    UNICODE_STRING buildPath = RTL_CONSTANT_STRING(
+        L"\\Registry\\Machine\\SOFTWARE\\Microsoft"
+        L"\\Windows NT\\CurrentVersion");
+    WCHAR buildGuid[40];
+    WCHAR bh[33];
+    RandHexString(bh, 32);
+    RtlStringCbPrintfW(buildGuid, sizeof(buildGuid),
+        L"%c%c%c%c%c%c%c%c-%c%c%c%c-4%c%c%c-%c%c%c%c-%c%c%c%c%c%c%c%c%c%c%c%c",
+        bh[0],bh[1],bh[2],bh[3],bh[4],bh[5],bh[6],bh[7],
+        bh[8],bh[9],bh[10],bh[11],bh[12],bh[13],bh[14],
+        bh[15],bh[16],bh[17],bh[18],bh[19],bh[20],bh[21],
+        bh[22],bh[23],bh[24],bh[25],bh[26],bh[27],bh[28],
+        bh[29],bh[30],bh[31]);
+    RegWriteStr(&buildPath, L"BuildGUID", buildGuid);
+
+    /* DigitalProductId — randomize the binary blob that contains
+       the encoded product key. Vanguard fingerprints this blob. */
+    {
+        UCHAR dpid[164];
+        ULONG di;
+        RtlZeroMemory(dpid, sizeof(dpid));
+        dpid[0] = 0xA4; dpid[1] = 0x00; /* size = 164 */
+        dpid[4] = 0x03; /* version 3 */
+        for (di = 8; di < 164; di++)
+            dpid[di] = (UCHAR)(RngNext() & 0xFF);
+        HANDLE hWin;
+        if (NT_SUCCESS(RegOpenKey(&buildPath, KEY_WRITE, &hWin))) {
+            UNICODE_STRING dpName = RTL_CONSTANT_STRING(L"DigitalProductId");
+            ZwSetValueKey(hWin, &dpName, 0, REG_BINARY, dpid, 164);
+            UNICODE_STRING dp4Name = RTL_CONSTANT_STRING(L"DigitalProductId4");
+            UCHAR dpid4[1272];
+            RtlZeroMemory(dpid4, sizeof(dpid4));
+            dpid4[0] = 0xF8; dpid4[1] = 0x04; /* size = 1272 */
+            dpid4[4] = 0x04; /* version 4 */
+            for (di = 8; di < 1272; di++)
+                dpid4[di] = (UCHAR)(RngNext() & 0xFF);
+            ZwSetValueKey(hWin, &dp4Name, 0, REG_BINARY, dpid4, 1272);
+            ZwClose(hWin);
+        }
+    }
+
+    /* Windows SQM / Telemetry MachineId */
+    UNICODE_STRING sqmPath = RTL_CONSTANT_STRING(
+        L"\\Registry\\Machine\\SOFTWARE\\Microsoft\\SQMClient");
+    {
+        WCHAR sqmId[40];
+        WCHAR sh[33];
+        RandHexString(sh, 32);
+        RtlStringCbPrintfW(sqmId, sizeof(sqmId),
+            L"{%c%c%c%c%c%c%c%c-%c%c%c%c-4%c%c%c-%c%c%c%c-%c%c%c%c%c%c%c%c%c%c%c%c}",
+            sh[0],sh[1],sh[2],sh[3],sh[4],sh[5],sh[6],sh[7],
+            sh[8],sh[9],sh[10],sh[11],sh[12],sh[13],sh[14],
+            sh[15],sh[16],sh[17],sh[18],sh[19],sh[20],sh[21],
+            sh[22],sh[23],sh[24],sh[25],sh[26],sh[27],sh[28],
+            sh[29],sh[30],sh[31]);
+        RegWriteStr(&sqmPath, L"MachineId", sqmId);
+    }
+
+    DbgPrint("[HWID] Machine IDs + hostname + telemetry patched\n");
+}
+
+/* ================================================================
+ *  Bluetooth MAC Address Spoof
+ *
+ *  Bluetooth adapter has a unique 6-byte address similar to NIC MAC.
+ *  Vanguard can read it from registry. We spoof it at boot time.
+ * ================================================================ */
+
+static void ApplyBluetoothSpoof(void)
+{
+    UCHAR btMac[6];
+    ULONG i;
+    for (i = 0; i < 6; i++) btMac[i] = (UCHAR)(RngNext() & 0xFF);
+    btMac[0] = (btMac[0] & 0xFE) | 0x02;
+
+    UNICODE_STRING btPath = RTL_CONSTANT_STRING(
+        L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet"
+        L"\\Services\\BTHPORT\\Parameters\\Devices");
+    HANDLE hBt;
+    UCHAR buf[512];
+    ULONG len;
+
+    if (!NT_SUCCESS(RegOpenKey(&btPath, KEY_READ, &hBt))) {
+        DbgPrint("[HWID] No Bluetooth devices in registry — skipped\n");
+        return;
+    }
+
+    ULONG btIdx = 0, btCount = 0;
+    while (NT_SUCCESS(ZwEnumerateKey(hBt, btIdx++, KeyBasicInformation,
+        buf, sizeof(buf), &len))) {
+        PKEY_BASIC_INFORMATION kbi = (PKEY_BASIC_INFORMATION)buf;
+        WCHAR subName[128];
+        ULONG nLen = kbi->NameLength / sizeof(WCHAR);
+        if (nLen >= 128) continue;
+        RtlCopyMemory(subName, kbi->Name, kbi->NameLength);
+        subName[nLen] = L'\0';
+
+        UNICODE_STRING subStr;
+        RtlInitUnicodeString(&subStr, subName);
+        OBJECT_ATTRIBUTES oa;
+        InitializeObjectAttributes(&oa, &subStr,
+            OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, hBt, NULL);
+        HANDLE hDev;
+        if (NT_SUCCESS(ZwOpenKey(&hDev, KEY_WRITE, &oa))) {
+            UNICODE_STRING addrName = RTL_CONSTANT_STRING(L"Address");
+            WCHAR btAddrStr[18];
+            RtlStringCbPrintfW(btAddrStr, sizeof(btAddrStr),
+                L"%02X:%02X:%02X:%02X:%02X:%02X",
+                btMac[0], btMac[1], btMac[2],
+                btMac[3], btMac[4], btMac[5]);
+            ZwSetValueKey(hDev, &addrName, 0, REG_SZ,
+                btAddrStr, (ULONG)(wcslen(btAddrStr) + 1) * sizeof(WCHAR));
+            btCount++;
+
+            /* Also spoof the binary address value if it exists */
+            UNICODE_STRING binAddr = RTL_CONSTANT_STRING(L"LocalAddress");
+            UCHAR btBin[8];
+            RtlZeroMemory(btBin, sizeof(btBin));
+            RtlCopyMemory(btBin, btMac, 6);
+            ZwSetValueKey(hDev, &binAddr, 0, REG_BINARY, btBin, 8);
+
+            ZwClose(hDev);
+        }
+    }
+    ZwClose(hBt);
+
+    /* Also spoof the radio's own address in BTHPORT\Parameters */
+    UNICODE_STRING radioPath = RTL_CONSTANT_STRING(
+        L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet"
+        L"\\Services\\BTHPORT\\Parameters");
+    {
+        HANDLE hRadio;
+        if (NT_SUCCESS(RegOpenKey(&radioPath, KEY_WRITE, &hRadio))) {
+            UNICODE_STRING laName = RTL_CONSTANT_STRING(L"LocalAddress");
+            UCHAR radioBin[8];
+            RtlZeroMemory(radioBin, sizeof(radioBin));
+            RtlCopyMemory(radioBin, btMac, 6);
+            ZwSetValueKey(hRadio, &laName, 0, REG_BINARY, radioBin, 8);
+            ZwClose(hRadio);
+        }
+    }
+
+    DbgPrint("[HWID] Bluetooth MAC spoofed (%u devices)\n", btCount);
+}
+
+/* ================================================================
+ *  USB / PnP Device Serial Spoof
+ *
+ *  USB HID devices (keyboard, mouse) have serial numbers stored in
+ *  registry. Vanguard fingerprints these. We enumerate and randomize.
+ * ================================================================ */
+
+static void ApplyUsbPnpSpoof(void)
+{
+    UNICODE_STRING usbPath = RTL_CONSTANT_STRING(
+        L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Enum\\USB");
+    HANDLE hUsb;
+    UCHAR buf[512];
+    ULONG len;
+    ULONG spoofCount = 0;
+
+    if (!NT_SUCCESS(RegOpenKey(&usbPath, KEY_READ, &hUsb))) {
+        DbgPrint("[HWID] No USB enum registry — skipped\n");
+        return;
+    }
+
+    /* Enumerate USB\VID_xxxx&PID_xxxx subkeys */
+    ULONG vidIdx = 0;
+    while (NT_SUCCESS(ZwEnumerateKey(hUsb, vidIdx++, KeyBasicInformation,
+        buf, sizeof(buf), &len))) {
+        PKEY_BASIC_INFORMATION k1 = (PKEY_BASIC_INFORMATION)buf;
+        WCHAR vid[128];
+        ULONG l1 = k1->NameLength / sizeof(WCHAR);
+        if (l1 >= 128) continue;
+        RtlCopyMemory(vid, k1->Name, k1->NameLength);
+        vid[l1] = L'\0';
+
+        UNICODE_STRING vidStr;
+        RtlInitUnicodeString(&vidStr, vid);
+        OBJECT_ATTRIBUTES oa1;
+        InitializeObjectAttributes(&oa1, &vidStr,
+            OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, hUsb, NULL);
+        HANDLE hVid;
+        if (!NT_SUCCESS(ZwOpenKey(&hVid, KEY_READ, &oa1))) continue;
+
+        /* Enumerate instance IDs (serial numbers) */
+        ULONG instIdx = 0;
+        while (NT_SUCCESS(ZwEnumerateKey(hVid, instIdx++, KeyBasicInformation,
+            buf, sizeof(buf), &len))) {
+            PKEY_BASIC_INFORMATION k2 = (PKEY_BASIC_INFORMATION)buf;
+            WCHAR instId[128];
+            ULONG l2 = k2->NameLength / sizeof(WCHAR);
+            if (l2 >= 128) continue;
+            RtlCopyMemory(instId, k2->Name, k2->NameLength);
+            instId[l2] = L'\0';
+
+            /* Open instance and write ParentIdPrefix (used for child enumeration) */
+            UNICODE_STRING instStr;
+            RtlInitUnicodeString(&instStr, instId);
+            OBJECT_ATTRIBUTES oa2;
+            InitializeObjectAttributes(&oa2, &instStr,
+                OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, hVid, NULL);
+            HANDLE hInst;
+            if (!NT_SUCCESS(ZwOpenKey(&hInst, KEY_READ | KEY_WRITE, &oa2)))
+                continue;
+
+            /* Check if device has a serial (non-"&" prefix instance ID) */
+            BOOLEAN hasSerial = TRUE;
+            if (l2 > 0 && instId[0] == L'&') hasSerial = FALSE;
+
+            if (hasSerial) {
+                /* Spoof ParentIdPrefix — this is used for child devices */
+                WCHAR newPrefix[20];
+                RtlStringCbPrintfW(newPrefix, sizeof(newPrefix),
+                    L"%04x&%04x&%01x",
+                    RngNext() & 0xFFFF, RngNext() & 0xFFFF, RngNext() & 0xF);
+                UNICODE_STRING pipName = RTL_CONSTANT_STRING(L"ParentIdPrefix");
+                ZwSetValueKey(hInst, &pipName, 0, REG_SZ,
+                    newPrefix, (ULONG)(wcslen(newPrefix) + 1) * sizeof(WCHAR));
+                spoofCount++;
+            }
+
+            ZwClose(hInst);
+        }
+        ZwClose(hVid);
+    }
+    ZwClose(hUsb);
+
+    /* Also spoof HID device instance serials */
+    UNICODE_STRING hidPath = RTL_CONSTANT_STRING(
+        L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Enum\\HID");
+    HANDLE hHid;
+    if (NT_SUCCESS(RegOpenKey(&hidPath, KEY_READ, &hHid))) {
+        ULONG hIdx = 0;
+        while (NT_SUCCESS(ZwEnumerateKey(hHid, hIdx++, KeyBasicInformation,
+            buf, sizeof(buf), &len))) {
+            PKEY_BASIC_INFORMATION k1 = (PKEY_BASIC_INFORMATION)buf;
+            WCHAR n1[128];
+            ULONG l1 = k1->NameLength / sizeof(WCHAR);
+            if (l1 >= 128) continue;
+            RtlCopyMemory(n1, k1->Name, k1->NameLength); n1[l1] = 0;
+
+            UNICODE_STRING s1; RtlInitUnicodeString(&s1, n1);
+            OBJECT_ATTRIBUTES oa1;
+            InitializeObjectAttributes(&oa1, &s1,
+                OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, hHid, NULL);
+            HANDLE h1;
+            if (!NT_SUCCESS(ZwOpenKey(&h1, KEY_READ, &oa1))) continue;
+
+            ULONG iIdx = 0;
+            while (NT_SUCCESS(ZwEnumerateKey(h1, iIdx++, KeyBasicInformation,
+                buf, sizeof(buf), &len))) {
+                PKEY_BASIC_INFORMATION k2 = (PKEY_BASIC_INFORMATION)buf;
+                WCHAR n2[128];
+                ULONG l2 = k2->NameLength / sizeof(WCHAR);
+                if (l2 >= 128) continue;
+                RtlCopyMemory(n2, k2->Name, k2->NameLength); n2[l2] = 0;
+
+                UNICODE_STRING s2; RtlInitUnicodeString(&s2, n2);
+                OBJECT_ATTRIBUTES oa2;
+                InitializeObjectAttributes(&oa2, &s2,
+                    OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, h1, NULL);
+                HANDLE h2;
+                if (NT_SUCCESS(ZwOpenKey(&h2, KEY_READ | KEY_WRITE, &oa2))) {
+                    UNICODE_STRING pipName = RTL_CONSTANT_STRING(L"ParentIdPrefix");
+                    WCHAR newPfx[20];
+                    RtlStringCbPrintfW(newPfx, sizeof(newPfx),
+                        L"%04x&%04x&%01x",
+                        RngNext() & 0xFFFF, RngNext() & 0xFFFF, RngNext() & 0xF);
+                    ZwSetValueKey(h2, &pipName, 0, REG_SZ,
+                        newPfx, (ULONG)(wcslen(newPfx) + 1) * sizeof(WCHAR));
+                    spoofCount++;
+                    ZwClose(h2);
+                }
+            }
+            ZwClose(h1);
+        }
+        ZwClose(hHid);
+    }
+
+    DbgPrint("[HWID] USB/HID PnP serial spoofed (%u devices)\n", spoofCount);
 }
 
 static void ApplyGpuSpoof(void)
@@ -1666,12 +2025,161 @@ static void ApplyGpuSpoof(void)
                 ZwSetValueKey(hSub, &vn, 0, REG_SZ,
                     g_Config.GpuDesc,
                     (ULONG)(wcslen(g_Config.GpuDesc) + 1) * sizeof(WCHAR));
+
+                UNICODE_STRING vn2 = RTL_CONSTANT_STRING(L"HardwareInformation.AdapterString");
+                ZwSetValueKey(hSub, &vn2, 0, REG_BINARY,
+                    g_Config.GpuDesc,
+                    (ULONG)(wcslen(g_Config.GpuDesc) + 1) * sizeof(WCHAR));
+
+                WCHAR biosVer[48];
+                RtlStringCbPrintfW(biosVer, sizeof(biosVer),
+                    L"Version %u%u.%u%u.%u%u.%u%u",
+                    RngNext()%10, RngNext()%10, RngNext()%10, RngNext()%10,
+                    RngNext()%10, RngNext()%10, RngNext()%10, RngNext()%10);
+                UNICODE_STRING vn3 = RTL_CONSTANT_STRING(L"HardwareInformation.BiosString");
+                ZwSetValueKey(hSub, &vn3, 0, REG_BINARY,
+                    biosVer, (ULONG)(wcslen(biosVer) + 1) * sizeof(WCHAR));
+
+                UNICODE_STRING vn4 = RTL_CONSTANT_STRING(L"HardwareInformation.ChipType");
+                WCHAR chipType[32];
+                RtlStringCbPrintfW(chipType, sizeof(chipType),
+                    L"G%u%u%u Rev. %c%u",
+                    RngNext()%10, RngNext()%10, RngNext()%10,
+                    (WCHAR)(L'A' + RngNext()%6), RngNext()%4 + 1);
+                ZwSetValueKey(hSub, &vn4, 0, REG_BINARY,
+                    chipType, (ULONG)(wcslen(chipType) + 1) * sizeof(WCHAR));
+
+                UNICODE_STRING vn5 = RTL_CONSTANT_STRING(L"HardwareInformation.DacType");
+                WCHAR dacType[] = L"Integrated RAMDAC";
+                ZwSetValueKey(hSub, &vn5, 0, REG_BINARY,
+                    dacType, (ULONG)(wcslen(dacType) + 1) * sizeof(WCHAR));
+
                 ZwClose(hSub);
             }
         }
     }
     ZwClose(hBase);
     DbgPrint("[HWID] GPU adapter description spoofed\n");
+}
+
+/* ================================================================
+ *  Monitor EDID Serial Spoof
+ *
+ *  EDID (Extended Display Identification Data) contains a 32-bit
+ *  hardware serial and optional ASCII serial string descriptor.
+ *  Anti-cheats read EDID from registry to fingerprint monitors.
+ *  We patch the cached EDID values before Vanguard loads.
+ * ================================================================ */
+
+static void PatchEdidBuffer(PUCHAR edid, ULONG edidLen)
+{
+    ULONG i, blk;
+    if (edidLen < 128) return;
+
+    if (edid[0] != 0x00 || edid[1] != 0xFF || edid[6] != 0xFF || edid[7] != 0x00)
+        return;
+
+    *(PULONG)(edid + 12) = RngNext();
+
+    for (blk = 0; blk < 4; blk++) {
+        ULONG off = 54 + blk * 18;
+        if (off + 18 > edidLen) break;
+
+        if (edid[off] == 0 && edid[off + 1] == 0 && edid[off + 3] == 0xFF) {
+            ULONG c;
+            for (c = 0; c < 8; c++)
+                edid[off + 5 + c] = RandAlphaNum();
+            for (c = 8; c < 13; c++)
+                edid[off + 5 + c] = 0x0A;
+        }
+    }
+
+    /* Recalculate checksum */
+    UCHAR sum = 0;
+    for (i = 0; i < 127; i++) sum += edid[i];
+    edid[127] = (UCHAR)(0 - sum);
+}
+
+static void ApplyEdidSpoof(void)
+{
+    UNICODE_STRING dispPath = RTL_CONSTANT_STRING(
+        L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Enum\\DISPLAY");
+    HANDLE hDisp;
+    UCHAR buf[512];
+    ULONG len, monIdx, instIdx;
+    ULONG patchCount = 0;
+
+    if (!NT_SUCCESS(RegOpenKey(&dispPath, KEY_READ, &hDisp))) return;
+
+    monIdx = 0;
+    while (NT_SUCCESS(ZwEnumerateKey(hDisp, monIdx++, KeyBasicInformation,
+        buf, sizeof(buf), &len))) {
+        PKEY_BASIC_INFORMATION k1 = (PKEY_BASIC_INFORMATION)buf;
+        WCHAR n1[64];
+        ULONG l1 = k1->NameLength / sizeof(WCHAR);
+        if (l1 >= 64) continue;
+        RtlCopyMemory(n1, k1->Name, k1->NameLength); n1[l1] = 0;
+
+        UNICODE_STRING s1; RtlInitUnicodeString(&s1, n1);
+        OBJECT_ATTRIBUTES oa1;
+        InitializeObjectAttributes(&oa1, &s1,
+            OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, hDisp, NULL);
+        HANDLE h1;
+        if (!NT_SUCCESS(ZwOpenKey(&h1, KEY_READ, &oa1))) continue;
+
+        instIdx = 0;
+        while (NT_SUCCESS(ZwEnumerateKey(h1, instIdx++, KeyBasicInformation,
+            buf, sizeof(buf), &len))) {
+            PKEY_BASIC_INFORMATION k2 = (PKEY_BASIC_INFORMATION)buf;
+            WCHAR n2[128];
+            ULONG l2 = k2->NameLength / sizeof(WCHAR);
+            if (l2 >= 128) continue;
+            RtlCopyMemory(n2, k2->Name, k2->NameLength); n2[l2] = 0;
+
+            UNICODE_STRING s2; RtlInitUnicodeString(&s2, n2);
+            OBJECT_ATTRIBUTES oa2;
+            InitializeObjectAttributes(&oa2, &s2,
+                OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, h1, NULL);
+            HANDLE h2;
+            if (!NT_SUCCESS(ZwOpenKey(&h2, KEY_READ, &oa2))) continue;
+
+            UNICODE_STRING dpName = RTL_CONSTANT_STRING(L"Device Parameters");
+            OBJECT_ATTRIBUTES oa3;
+            InitializeObjectAttributes(&oa3, &dpName,
+                OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, h2, NULL);
+            HANDLE h3;
+            if (NT_SUCCESS(ZwOpenKey(&h3, KEY_READ | KEY_WRITE, &oa3))) {
+                UNICODE_STRING edidName = RTL_CONSTANT_STRING(L"EDID");
+                UCHAR kvBuf[512];
+                ULONG kvLen;
+                NTSTATUS st = ZwQueryValueKey(h3, &edidName,
+                    KeyValuePartialInformation, kvBuf, sizeof(kvBuf), &kvLen);
+                if (NT_SUCCESS(st)) {
+                    PKEY_VALUE_PARTIAL_INFORMATION kv =
+                        (PKEY_VALUE_PARTIAL_INFORMATION)kvBuf;
+                    if (kv->DataLength >= 128 && kv->DataLength <= 256) {
+                        UCHAR edidCopy[256];
+                        RtlCopyMemory(edidCopy, kv->Data, kv->DataLength);
+                        PatchEdidBuffer(edidCopy, kv->DataLength);
+
+                        ZwSetValueKey(h3, &edidName, 0, REG_BINARY,
+                            edidCopy, kv->DataLength);
+
+                        UNICODE_STRING overName =
+                            RTL_CONSTANT_STRING(L"EDID_OVERRIDE");
+                        ZwSetValueKey(h3, &overName, 0, REG_BINARY,
+                            edidCopy, kv->DataLength);
+                        patchCount++;
+                    }
+                }
+                ZwClose(h3);
+            }
+            ZwClose(h2);
+        }
+        ZwClose(h1);
+    }
+    ZwClose(hDisp);
+    DbgPrint("[HWID] Monitor EDID patched (%u monitors)\n", patchCount);
 }
 
 static void ApplyDiskRegistry(void)
@@ -2124,7 +2632,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
 {
     if (DriverObject)
         DriverObject->DriverUnload = DriverUnload;
-    DbgPrint("[HWID] DriverEntry v5 — Boot Driver Edition\n");
+    DbgPrint("[HWID] DriverEntry v7 — Boot Driver Edition\n");
 
     RngInit();
 
@@ -2149,51 +2657,60 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     ApplyVolumeSerial();
     ApplySecureBootRegistry();
 
-    /* Phase 2: Nuke ACPI firmware tables (MSDM/SLIC) */
+    /* Phase 2: Monitor EDID serial spoof */
+    ApplyEdidSpoof();
+
+    /* Phase 3: Bluetooth MAC spoof */
+    ApplyBluetoothSpoof();
+
+    /* Phase 4: USB/PnP device serial spoof */
+    ApplyUsbPnpSpoof();
+
+    /* Phase 5: Nuke ACPI firmware tables (MSDM/SLIC) */
     NukeAcpiTables();
 
-    /* Phase 3: Install kernel IOCTL hooks */
+    /* Phase 6: Install kernel IOCTL hooks */
     st = InstallDiskHook();
     if (NT_SUCCESS(st))
         DbgPrint("[HWID] Disk IOCTL hook active\n");
     else
         DbgPrint("[HWID] Disk hook failed (0x%08X)\n", st);
 
-    /* Phase 4: TPM/TBS hook for PCR7 interception */
+    /* Phase 7: TPM/TBS hook for PCR7 interception */
     st = InstallTbsHook();
     if (NT_SUCCESS(st))
         DbgPrint("[HWID] TBS hook active\n");
     else
         DbgPrint("[HWID] TBS hook failed (0x%08X)\n", st);
 
-    /* Phase 5: TPM device hook for direct PCR7 access */
+    /* Phase 8: TPM device hook for direct PCR7 access */
     st = InstallTpmHook();
     if (NT_SUCCESS(st))
         DbgPrint("[HWID] TPM device hook active\n");
     else
         DbgPrint("[HWID] TPM device hook failed (0x%08X)\n", st);
 
-    /* Phase 6: NDIS MAC address hook (kernel-level, not just registry) */
+    /* Phase 9: NDIS MAC address hook (kernel-level, not just registry) */
     st = InstallNdisHook();
     if (NT_SUCCESS(st))
         DbgPrint("[HWID] NDIS MAC hook active\n");
     else
         DbgPrint("[HWID] NDIS hook failed (0x%08X)\n", st);
 
-    /* Phase 7: Patch kernel SeSecureBootEnabled global */
+    /* Phase 10: Patch kernel SeSecureBootEnabled global */
     PatchSeSecureBootEnabled();
     if (g_SbPatched)
         DbgPrint("[HWID] Kernel SecureBoot patched to TRUE\n");
     else
         DbgPrint("[HWID] SeSecureBootEnabled already TRUE or not found\n");
 
-    /* Phase 8: NtQuerySystemInformation hook for SMBIOS + SecureBoot info */
+    /* Phase 11: NtQuerySystemInformation hook for SMBIOS + SecureBoot + ACPI */
     st = InstallNtQsiHook();
     if (NT_SUCCESS(st))
         DbgPrint("[HWID] NtQSI hook active\n");
     else
         DbgPrint("[HWID] NtQSI hook failed (0x%08X)\n", st);
 
-    DbgPrint("[HWID] All spoofs applied — v5 full coverage (8 phases)\n");
+    DbgPrint("[HWID] All spoofs applied — v7 full coverage (12 phases)\n");
     return STATUS_SUCCESS;
 }
