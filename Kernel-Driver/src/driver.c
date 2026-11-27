@@ -423,20 +423,76 @@ static void GenerateConfig(PSPOOF_CONFIG cfg)
     ULONG i;
     RtlZeroMemory(cfg, sizeof(*cfg));
 
-    /* Disk serial: XXXX_XXXX_XXXX_XXXX pattern (hex with underscores) */
-    RtlStringCbPrintfA(cfg->DiskSerial, sizeof(cfg->DiskSerial),
-        "%04X_%04X_%04X_%04X",
-        RngNext() & 0xFFFF, RngNext() & 0xFFFF,
-        RngNext() & 0xFFFF, RngNext() & 0xFFFF);
-    RandString(cfg->DiskModel, 16);
-    RandString(cfg->DiskFirmware, 8);
+    /* Disk serial: NVMe-style "XXXX_XXXX_XXXX_XXXX_XXXX" or
+       Samsung/WD style "S4EVNX0R800123" pattern */
+    {
+        ULONG diskStyle = RngNext() % 3;
+        if (diskStyle == 0) {
+            /* Samsung NVMe: S + 5 alphanum + 6 digits */
+            RtlStringCbPrintfA(cfg->DiskSerial, sizeof(cfg->DiskSerial),
+                "S%c%c%c%c%c%06u",
+                RandAlphaNum(), RandAlphaNum(), RandAlphaNum(),
+                RandAlphaNum(), RandAlphaNum(), RngNext() % 1000000);
+        } else if (diskStyle == 1) {
+            /* WD NVMe: "2138_B7ED_8140_591B." hex blocks */
+            RtlStringCbPrintfA(cfg->DiskSerial, sizeof(cfg->DiskSerial),
+                "%04X_%04X_%04X_%04X.",
+                RngNext() & 0xFFFF, RngNext() & 0xFFFF,
+                RngNext() & 0xFFFF, RngNext() & 0xFFFF);
+        } else {
+            /* Generic SATA: "WD-WMC1T0123456" */
+            RtlStringCbPrintfA(cfg->DiskSerial, sizeof(cfg->DiskSerial),
+                "WD-WMC%c%c%07u",
+                RandAlphaNum(), RandAlphaNum(), RngNext() % 10000000);
+        }
+    }
 
-    UCHAR mac[6];
-    for (i = 0; i < 6; i++) mac[i] = (UCHAR)(RngNext() & 0xFF);
-    mac[0] = (mac[0] & 0xFE) | 0x02;
-    RtlStringCbPrintfW(cfg->MacAddress, sizeof(cfg->MacAddress),
-        L"%02X%02X%02X%02X%02X%02X",
-        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+    /* Disk model: realistic NVMe/SSD model names */
+    {
+        static const CHAR *models[] = {
+            "Samsung SSD 980 ",  "Samsung SSD 970E",
+            "WDC WDS500G2B0C ",  "WDC WD10EZEX-00W",
+            "KINGSTON SA400S3",  "CT500MX500SSD1  ",
+            "INTEL SSDPEKNW01",  "SK hynix PC801  ",
+            "Micron 2450 NVMe",  "ADATA SX8200PNP "
+        };
+        ULONG mi = RngNext() % 10;
+        RtlStringCbCopyA(cfg->DiskModel, sizeof(cfg->DiskModel), models[mi]);
+    }
+
+    /* Disk firmware: realistic version patterns */
+    {
+        static const CHAR *firmwares[] = {
+            "1B2QGXA7", "SVQ02B6Q", "23.00.14", "GXA7401Q",
+            "2B2QGXA7", "HPS4", "1115", "FW02", "11.3", "0119"
+        };
+        ULONG fi = RngNext() % 10;
+        RtlStringCbCopyA(cfg->DiskFirmware, sizeof(cfg->DiskFirmware), firmwares[fi]);
+    }
+
+    /* NIC MAC: use real vendor OUI prefixes (first 3 bytes)
+       so the MAC looks like it belongs to a real NIC */
+    {
+        static const UCHAR ouis[][3] = {
+            {0xFC, 0x34, 0x97},  /* Intel Wi-Fi (common laptop) */
+            {0x48, 0x51, 0xC5},  /* Intel Wi-Fi */
+            {0xA4, 0xBB, 0x6D},  /* Intel Ethernet */
+            {0x00, 0x1E, 0x33},  /* Intel Corporation */
+            {0x9C, 0x2D, 0xCD},  /* Intel Wi-Fi 6E */
+            {0xDC, 0x41, 0xA9},  /* Intel Wi-Fi */
+            {0x34, 0xCF, 0xF6},  /* Intel Corporation */
+            {0x08, 0x71, 0x90},  /* Intel Wi-Fi */
+        };
+        ULONG oi = RngNext() % 8;
+        UCHAR mac[6];
+        mac[0] = ouis[oi][0]; mac[1] = ouis[oi][1]; mac[2] = ouis[oi][2];
+        mac[3] = (UCHAR)(RngNext() & 0xFF);
+        mac[4] = (UCHAR)(RngNext() & 0xFF);
+        mac[5] = (UCHAR)(RngNext() & 0xFF);
+        RtlStringCbPrintfW(cfg->MacAddress, sizeof(cfg->MacAddress),
+            L"%02X%02X%02X%02X%02X%02X",
+            mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+    }
 
     WCHAR hex[33];
     RandHexString(hex, 32);
@@ -471,9 +527,25 @@ static void GenerateConfig(PSPOOF_CONFIG cfg)
     cfg->InstallDate = 1700000000 + (RngNext() % 30000000);
     cfg->VolumeSerial = ((ULONG64)(RngNext()) << 32) | RngNext();
 
-    RtlStringCbPrintfW(cfg->GpuDesc, sizeof(cfg->GpuDesc),
-        L"NVIDIA GeForce GTX %u%u%u0",
-        (RngNext() % 3) + 1, RngNext() % 10, RngNext() % 10);
+    /* GPU: pick from real NVIDIA models (RTX era, matching modern laptops) */
+    {
+        static const WCHAR *gpuModels[] = {
+            L"NVIDIA GeForce RTX 3060 Laptop GPU",
+            L"NVIDIA GeForce RTX 3070 Laptop GPU",
+            L"NVIDIA GeForce RTX 3080 Laptop GPU",
+            L"NVIDIA GeForce RTX 4060 Laptop GPU",
+            L"NVIDIA GeForce RTX 4070 Laptop GPU",
+            L"NVIDIA GeForce RTX 4080 Laptop GPU",
+            L"NVIDIA GeForce RTX 4090 Laptop GPU",
+            L"NVIDIA GeForce RTX 3060",
+            L"NVIDIA GeForce RTX 3070",
+            L"NVIDIA GeForce RTX 4060",
+            L"NVIDIA GeForce RTX 4070 SUPER",
+            L"NVIDIA GeForce RTX 4080 SUPER",
+        };
+        ULONG gi = RngNext() % 12;
+        RtlStringCbCopyW(cfg->GpuDesc, sizeof(cfg->GpuDesc), gpuModels[gi]);
+    }
 
     cfg->Valid = TRUE;
 }
