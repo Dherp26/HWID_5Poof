@@ -1,0 +1,83 @@
+name: Build EFI Spoofer
+
+on:
+  push:
+    paths:
+      - 'EFI-Spoofer/**'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install gnu-efi
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gnu-efi
+
+      - name: Build EFI binaries
+        working-directory: EFI-Spoofer
+        run: |
+          mkdir -p build && cd build
+          cmake ..
+          make -j$(nproc) 2>&1 || true
+
+          echo "=== Build results ==="
+          for f in hwid_rt.efi loader.efi hwid.efi; do
+            if [ -f "$f" ]; then
+              sz=$(stat -c%s "$f")
+              echo "$f: $sz bytes"
+            else
+              echo "$f: NOT FOUND"
+            fi
+          done
+
+      - name: Package release
+        working-directory: EFI-Spoofer
+        run: |
+          mkdir -p release
+          cp build/hwid_rt.efi release/ 2>/dev/null || true
+          cp build/loader.efi release/ 2>/dev/null || true
+          cp build/hwid.efi release/ 2>/dev/null || true
+
+          # Include PreLoader and HashTool from USB-SecureBoot
+          cp ../USB-SecureBoot/PreLoader.efi release/ 2>/dev/null || true
+          cp ../USB-SecureBoot/HashTool.efi release/ 2>/dev/null || true
+
+          cd release && zip ../efi-spoofer.zip *.efi
+          echo "=== Release contents ==="
+          ls -lh *.efi
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: "efi-build-${{ github.run_number }}"
+          name: "EFI Spoofer — Build #${{ github.run_number }}"
+          body: |
+            ## EFI HWID Spoofer
+
+            Commit: ${{ github.sha }}
+
+            **Files:**
+            - `hwid_rt.efi` — EFI Runtime Driver (patches SMBIOS, NIC, TPM, SecureBoot)
+            - `loader.efi` — Boot loader (loads hwid_rt.efi, chains Windows)
+            - `hwid.efi` — Legacy single-file version
+            - `PreLoader.efi` — Microsoft-signed shim (for SecureBoot)
+            - `HashTool.efi` — Hash enrollment tool
+
+            **USB Setup:**
+            ```
+            EFI/BOOT/BOOTX64.EFI   ← PreLoader.efi (rename)
+            EFI/BOOT/loader.efi
+            EFI/BOOT/hwid_rt.efi
+            EFI/BOOT/HashTool.efi
+            ```
+          files: |
+            EFI-Spoofer/efi-spoofer.zip
+          draft: false
+          prerelease: false
