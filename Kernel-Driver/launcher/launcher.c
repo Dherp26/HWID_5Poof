@@ -616,11 +616,26 @@ static void FindModuleBases(void)
 {
     pNtQuerySystemInformation NtQSI = (pNtQuerySystemInformation)
         GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQuerySystemInformation");
+    if (!NtQSI) {
+        LogFail("Cannot resolve NtQuerySystemInformation");
+        return;
+    }
     ULONG needed = 0;
-    NtQSI(SystemModuleInformation, NULL, 0, &needed);
+    NTSTATUS st = NtQSI(SystemModuleInformation, NULL, 0, &needed);
+    if (needed == 0) {
+        LogFail("NtQuerySystemInformation returned 0 bytes needed (NTSTATUS=0x%lX)", st);
+        LogWarn("Pastikan jalankan sebagai Administrator");
+        return;
+    }
     RTL_PROCESS_MODULES *m = (RTL_PROCESS_MODULES *)malloc(needed);
     if (!m) return;
-    if (NtQSI(SystemModuleInformation, m, needed, &needed) != 0) { free(m); return; }
+    st = NtQSI(SystemModuleInformation, m, needed, &needed);
+    if (st != 0) {
+        LogFail("NtQuerySystemInformation failed (NTSTATUS=0x%lX, needed=%lu)", st, needed);
+        free(m);
+        return;
+    }
+    LogInfo("Found %lu kernel modules", m->NumberOfModules);
 
     for (ULONG i = 0; i < m->NumberOfModules; i++) {
         PCHAR name = (PCHAR)(m->Modules[i].FullPathName + m->Modules[i].OffsetToFileName);
@@ -893,6 +908,30 @@ static void UnloadVulnDriver(void)
 }
 
 /* ================================================================
+ *  Privilege management
+ * ================================================================ */
+
+static BOOL EnablePrivilege(LPCWSTR privName)
+{
+    HANDLE hToken;
+    if (!OpenProcessToken(GetCurrentProcess(),
+            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &hToken))
+        return FALSE;
+
+    TOKEN_PRIVILEGES tp;
+    tp.PrivilegeCount = 1;
+    tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+    if (!LookupPrivilegeValueW(NULL, privName, &tp.Privileges[0].Luid)) {
+        CloseHandle(hToken);
+        return FALSE;
+    }
+
+    BOOL ok = AdjustTokenPrivileges(hToken, FALSE, &tp, 0, NULL, NULL);
+    CloseHandle(hToken);
+    return ok && GetLastError() != ERROR_NOT_ALL_ASSIGNED;
+}
+
+/* ================================================================
  *  Network cleanup
  * ================================================================ */
 
@@ -1102,6 +1141,11 @@ int wmain(int argc, wchar_t *argv[])
 
     /* ======== PHASE 2: Kernel access ======== */
     printf(CLR_CYAN "\n  --- PHASE 2: RING 0 ACCESS ---\n\n" CLR_RESET);
+
+    if (EnablePrivilege(SE_DEBUG_NAME))
+        LogOk("SeDebugPrivilege enabled");
+    else
+        LogWarn("SeDebugPrivilege failed — module enumeration may fail");
 
     LogInfo("Resolving kernel module bases...");
     FindModuleBases();
