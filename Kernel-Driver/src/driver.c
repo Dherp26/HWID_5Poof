@@ -756,21 +756,13 @@ static void ApplySmbios(void)
         L"\\Registry\\Machine\\HARDWARE\\DESCRIPTION\\System\\BIOS");
     WCHAR buf[256];
 
-    /* Manufacturer & Product — extract from ORIGINAL buffer to keep LENOVO */
-    ExtractSmbiosStr(g_OrigSmbios, g_OrigSmbiosSize, 1, 0x04, buf, 256);
-    if (buf[0]) RegWriteStr(&biosPath, L"SystemManufacturer", buf);
-    ExtractSmbiosStr(g_OrigSmbios, g_OrigSmbiosSize, 1, 0x05, buf, 256);
-    if (buf[0]) RegWriteStr(&biosPath, L"SystemProductName", buf);
+    /* Manufacturer — always LENOVO (hardcoded, never from SMBIOS buffer) */
+    RegWriteStr(&biosPath, L"SystemManufacturer", L"LENOVO");
+    RegWriteStr(&biosPath, L"BaseBoardManufacturer", L"LENOVO");
 
     /* Serial — extract from SPOOFED buffer (randomized) */
     ExtractSmbiosStr(g_SpoofSmbios, g_SpoofSmbiosSize, 1, 0x07, buf, 256);
     if (buf[0]) RegWriteStr(&biosPath, L"SystemSerialNumber", buf);
-
-    /* Baseboard: manufacturer & product from ORIGINAL, serial would be in raw blob */
-    ExtractSmbiosStr(g_OrigSmbios, g_OrigSmbiosSize, 2, 0x04, buf, 256);
-    if (buf[0]) RegWriteStr(&biosPath, L"BaseBoardManufacturer", buf);
-    ExtractSmbiosStr(g_OrigSmbios, g_OrigSmbiosSize, 2, 0x05, buf, 256);
-    if (buf[0]) RegWriteStr(&biosPath, L"BaseBoardProduct", buf);
 
     DbgPrint("[HWID] SMBIOS + BIOS registry patched\n");
 }
