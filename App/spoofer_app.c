@@ -269,9 +269,9 @@ static void SeedInit(void)
     }
 
     HMODULE hAdv = GetModuleHandleW(L"advapi32.dll");
-    typedef BOOL (WINAPI *pGenRandom)(HCRYPTPROV, DWORD, BYTE*);
-    pGenRandom gen = (pGenRandom)GetProcAddress(hAdv, "SystemFunction036");
-    if (gen) gen(0, SEED_SIZE, g_Seed);
+    typedef BOOLEAN (WINAPI *pRtlGenRandom)(PVOID, ULONG);
+    pRtlGenRandom gen = (pRtlGenRandom)GetProcAddress(hAdv, "SystemFunction036");
+    if (gen) gen(g_Seed, SEED_SIZE);
     else { srand(GetTickCount()); for (int i = 0; i < SEED_SIZE; i++) g_Seed[i] = (UCHAR)(rand()&0xFF); }
 
     r = RegCreateKeyExW(HKEY_LOCAL_MACHINE, SEED_REG_PATH, 0, NULL,
