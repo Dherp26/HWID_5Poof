@@ -3645,8 +3645,8 @@ static void ApplyForensicCleanup(void)
 typedef struct _VMX_CPU_CTX {
     PVOID  VmxonRegion;
     PVOID  VmcsRegion;
-    PHYSICAL_ADDRESS VmxonPhys;
-    PHYSICAL_ADDRESS VmcsPhys;
+    ULONG64 VmxonPhys;
+    ULONG64 VmcsPhys;
     BOOLEAN Active;
     ULONG64 HostStackTop;
 } VMX_CPU_CTX;
@@ -3822,7 +3822,7 @@ static BOOLEAN VmxHandleExitAsm(VMX_GUEST_REGS *regs)
 #endif /* 0 — ASM version */
 
 /* Allocate 4KB-aligned page for VMXON/VMCS region */
-static PVOID VmxAllocPage(PHYSICAL_ADDRESS *outPhys)
+static PVOID VmxAllocPage(ULONG64 *outPhys)
 {
     PHYSICAL_ADDRESS low = {0}, high;
     high.QuadPart = -1LL;
@@ -3830,7 +3830,7 @@ static PVOID VmxAllocPage(PHYSICAL_ADDRESS *outPhys)
         PAGE_SIZE, low, high, low, MmCached);
     if (!page) return NULL;
     RtlZeroMemory(page, PAGE_SIZE);
-    *outPhys = MmGetPhysicalAddress(page);
+    *outPhys = MmGetPhysicalAddress(page).QuadPart;
 
     /* Write VMCS revision ID from IA32_VMX_BASIC */
     ULONG64 basic = __readmsr(IA32_VMX_BASIC);
@@ -3867,29 +3867,25 @@ static void VmxHostEntryPoint(void)
        are still guest values at this point in the generated code.
        We capture what we can. */
     for (;;) {
-        /* Read guest RIP for diagnostics */
-        ULONG reason = (ULONG)(__vmx_vmread(VMCS_EXIT_REASON) & 0xFFFF);
-        ULONG instrLen = (ULONG)__vmx_vmread(VMCS_EXIT_INSTR_LEN);
+        size_t valReason = 0, valInstrLen = 0, valRip = 0;
+        __vmx_vmread(VMCS_EXIT_REASON, &valReason);
+        __vmx_vmread(VMCS_EXIT_INSTR_LEN, &valInstrLen);
+        ULONG reason = (ULONG)(valReason & 0xFFFF);
+        ULONG instrLen = (ULONG)valInstrLen;
 
         if (reason == EXIT_REASON_CPUID) {
-            /* CPUID exit: advance RIP past the instruction.
-               Without ASM trampoline we can't reliably read guest RAX
-               (the leaf number) since C prologue clobbers it.
-               The registry + NtQSI hooks handle value replacement.
-               VMX layer ensures CPUID always exits (defense-in-depth:
-               anti-cheat can't skip our hooks by calling CPUID directly). */
-            __vmx_vmwrite(VMCS_GUEST_RIP,
-                __vmx_vmread(VMCS_GUEST_RIP) + instrLen);
+            __vmx_vmread(VMCS_GUEST_RIP, &valRip);
+            __vmx_vmwrite(VMCS_GUEST_RIP, valRip + instrLen);
         }
         else if (reason == EXIT_REASON_VMCALL) {
-            __vmx_vmwrite(VMCS_GUEST_RIP,
-                __vmx_vmread(VMCS_GUEST_RIP) + instrLen);
+            __vmx_vmread(VMCS_GUEST_RIP, &valRip);
+            __vmx_vmwrite(VMCS_GUEST_RIP, valRip + instrLen);
         }
         else {
-            /* Unknown exit — advance and resume */
-            if (instrLen > 0)
-                __vmx_vmwrite(VMCS_GUEST_RIP,
-                    __vmx_vmread(VMCS_GUEST_RIP) + instrLen);
+            if (instrLen > 0) {
+                __vmx_vmread(VMCS_GUEST_RIP, &valRip);
+                __vmx_vmwrite(VMCS_GUEST_RIP, valRip + instrLen);
+            }
         }
 
         /* Resume guest */
