@@ -596,9 +596,9 @@ static void SpoofDiskRegistry(void)
     LPCWSTR base = L"HARDWARE\\DEVICEMAP\\Scsi";
     HKEY hScsi;
     if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, base, 0, KEY_READ, &hScsi) != ERROR_SUCCESS) return;
-    WCHAR wSerial[22];
-    for (int i=0; i<20 && g_Config.DiskSerial[i]; i++) wSerial[i]=(WCHAR)g_Config.DiskSerial[i];
-    wSerial[20]=L'\0';
+    WCHAR wSerial[22]; int wi=0;
+    for (; wi<20 && g_Config.DiskSerial[wi]; wi++) wSerial[wi]=(WCHAR)g_Config.DiskSerial[wi];
+    wSerial[wi]=L'\0';
 
     DWORD i0=0; WCHAR n1[64]; DWORD l1;
     while (l1=64, RegEnumKeyExW(hScsi,i0++,n1,&l1,NULL,NULL,NULL,NULL)==ERROR_SUCCESS) {
@@ -1676,16 +1676,24 @@ static DWORD WINAPI ThreadTpmSpoof(LPVOID lpParam)
 static DWORD WINAPI ThreadPermanentSpoof(LPVOID lpParam)
 {
     (void)lpParam;
-    __try {
     LogInfo(L"Permanent Spoof starting...");
-    SeedInit();
-    if (!LoadSpoofConfig()) { GenerateSpoofConfig(); SaveSpoofConfig(); LogOk(L"New config generated"); }
-    else LogInfo(L"Using existing config");
 
-    /* Try boot driver install if resources are embedded */
+    LogInfo(L"[1/9] SeedInit...");
+    __try { SeedInit(); } __except(EXCEPTION_EXECUTE_HANDLER) {
+        LogFail(L"CRASH at [1/9] SeedInit (0x%08X)", GetExceptionCode()); return 1; }
+
+    LogInfo(L"[2/9] LoadSpoofConfig...");
+    __try {
+        if (!LoadSpoofConfig()) { GenerateSpoofConfig(); SaveSpoofConfig(); LogOk(L"New config generated"); }
+        else LogInfo(L"Using existing config");
+    } __except(EXCEPTION_EXECUTE_HANDLER) {
+        LogFail(L"CRASH at [2/9] Config (0x%08X)", GetExceptionCode()); return 1; }
+
+    LogInfo(L"[3/9] Boot driver install...");
+    __try {
     HRSRC hTest = FindResourceW(g_hInst, MAKEINTRESOURCE(IDR_SPOOFER_SYS), RT_RCDATA);
     if (hTest) {
-        LogInfo(L"Embedded drivers detected — installing boot driver...");
+        LogInfo(L"Embedded drivers detected — extracting...");
         WCHAR tmpDir[MAX_PATH];
         GetTempDriverDir(tmpDir, MAX_PATH);
         WCHAR spooferPath[MAX_PATH], rtkioPath[MAX_PATH], nalPath2[MAX_PATH];
@@ -1700,6 +1708,7 @@ static DWORD WINAPI ThreadPermanentSpoof(LPVOID lpParam)
         ExtractResource(IDR_RTKIO_SYS, rtkioPath);
         ExtractResource(IDR_NAL_SYS, nalPath2);
         ExtractResource(IDR_SAWV1_SYS, amiPath2);
+        LogInfo(L"[3/9] Drivers extracted, loading BYOVD...");
         if (drvOk) {
             BOOL vulnOk = TryLoadVulnDriver(tmpDir, L"rtkiow10x64.sys",
                 RTKIO_SERVICE_NAME, RTKIO_DEVICE_NAME, VULN_RTKIO);
@@ -1714,8 +1723,10 @@ static DWORD WINAPI ThreadPermanentSpoof(LPVOID lpParam)
                     AMI_SERVICE_NAME, AMI_DEVICE_NAME, VULN_AMI);
             }
             if (vulnOk) {
+                LogInfo(L"[3/9] BYOVD loaded, finding DTB...");
                 g_DTB = FindDTB();
                 if (g_DTB) {
+                    LogInfo(L"[3/9] DTB found, patching DSE...");
                     FindModuleBases();
                     if (g_NtBase && FindCiOptions() && PatchDSE()) {
                         LogOk(L"DSE disabled");
@@ -1733,7 +1744,11 @@ static DWORD WINAPI ThreadPermanentSpoof(LPVOID lpParam)
                         LogOk(L"Boot driver installed");
                         RestoreDSE();
                         LogOk(L"DSE restored");
+                    } else {
+                        LogFail(L"[3/9] DSE patch failed (NtBase=%p)", (void*)g_NtBase);
                     }
+                } else {
+                    LogFail(L"[3/9] DTB not found");
                 }
                 UnloadVulnDriver();
             } else {
@@ -1745,28 +1760,51 @@ static DWORD WINAPI ThreadPermanentSpoof(LPVOID lpParam)
         DeleteFileW(nalPath2);
         RemoveDirectoryW(tmpDir);
     }
+    } __except(EXCEPTION_EXECUTE_HANDLER) {
+        LogFail(L"CRASH at [3/9] boot driver (0x%08X)", GetExceptionCode()); }
 
-    SpoofSmbiosRegistry();
-    SpoofBiosRegistry();
-    if (g_EthSpoof) SpoofNicMac();
-    SpoofMachineIds();
-    if (g_GpuSpoof) SpoofGpuRegistry();
-    SpoofDiskRegistry();
-    SpoofVolumeSerial(L'C');
-    SpoofSecureBootRegistry();
-    FlushNetworkState();
+    LogInfo(L"[4/9] SMBIOS registry...");
+    __try { SpoofSmbiosRegistry(); } __except(EXCEPTION_EXECUTE_HANDLER) {
+        LogFail(L"CRASH at [4/9] SMBIOS (0x%08X)", GetExceptionCode()); }
 
+    LogInfo(L"[5/9] BIOS registry...");
+    __try { SpoofBiosRegistry(); } __except(EXCEPTION_EXECUTE_HANDLER) {
+        LogFail(L"CRASH at [5/9] BIOS (0x%08X)", GetExceptionCode()); }
+
+    LogInfo(L"[6/9] NIC + Machine IDs...");
+    __try {
+        if (g_EthSpoof) SpoofNicMac();
+        SpoofMachineIds();
+        if (g_GpuSpoof) SpoofGpuRegistry();
+    } __except(EXCEPTION_EXECUTE_HANDLER) {
+        LogFail(L"CRASH at [6/9] NIC/IDs (0x%08X)", GetExceptionCode()); }
+
+    LogInfo(L"[7/9] Disk registry...");
+    __try { SpoofDiskRegistry(); } __except(EXCEPTION_EXECUTE_HANDLER) {
+        LogFail(L"CRASH at [7/9] Disk (0x%08X)", GetExceptionCode()); }
+
+    LogInfo(L"[8/9] Volume serial...");
+    __try { SpoofVolumeSerial(L'C'); } __except(EXCEPTION_EXECUTE_HANDLER) {
+        LogFail(L"CRASH at [8/9] Volume (0x%08X)", GetExceptionCode()); }
+
+    LogInfo(L"[9/9] SecureBoot + Network flush...");
+    __try {
+        SpoofSecureBootRegistry();
+        FlushNetworkState();
+    } __except(EXCEPTION_EXECUTE_HANDLER) {
+        LogFail(L"CRASH at [9/9] SecureBoot/Net (0x%08X)", GetExceptionCode()); }
+
+    __try {
     STARTUPINFOW si = {sizeof(si)}; PROCESS_INFORMATION pi;
     si.dwFlags = STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
     WCHAR cmd[] = L"cmd /c del /q /f %SYSTEMROOT%\\Prefetch\\*.pf >nul 2>&1";
     CreateProcessW(NULL,cmd,NULL,NULL,FALSE,CREATE_NO_WINDOW,NULL,NULL,&si,&pi);
     WaitForSingleObject(pi.hProcess,5000); CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
-    LogOk(L"Permanent Spoof complete! Reboot to apply volume serial.");
+    } __except(EXCEPTION_EXECUTE_HANDLER) { /* ignore prefetch crash */ }
+
+    LogOk(L"Permanent Spoof complete! Reboot to apply.");
     g_MoboLocked = TRUE;
     InvalidateRect(g_hWnd, NULL, FALSE);
-    } __except(EXCEPTION_EXECUTE_HANDLER) {
-        LogFail(L"Permanent Spoof crashed! Check logs.");
-    }
     return 0;
 }
 
