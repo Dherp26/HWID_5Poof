@@ -668,7 +668,7 @@ static void FlushNetworkState(void)
  *  BYOVD + DSE Bypass + Boot Driver
  * ================================================================ */
 
-typedef enum { VULN_RTKIO, VULN_NAL, VULN_NONE } VULN_DRIVER_TYPE;
+typedef enum { VULN_RTKIO, VULN_NAL, VULN_AMI, VULN_NONE } VULN_DRIVER_TYPE;
 static VULN_DRIVER_TYPE g_VulnType = VULN_NONE;
 static HANDLE g_hDev = INVALID_HANDLE_VALUE;
 
@@ -690,6 +690,13 @@ typedef struct { ULONG_PTR Off; ULONG_PTR Kern; ULONG_PTR User; ULONG Size; } NA
 #define NAL_SERVICE_NAME L"Nal"
 #define IOCTL_NAL_MAP    0x80862007
 #define IOCTL_NAL_UNMAP  0x80862008
+
+#define AMI_DEVICE_NAME  L"\\\\.\\genericdrv"
+#define AMI_SERVICE_NAME L"genericdrv"
+typedef struct { ULONG_PTR PhysAddr; ULONG Size; } AMI_MAP_IN;
+typedef struct { ULONG_PTR MappedVA; } AMI_MAP_OUT;
+#define IOCTL_AMI_MAP    CTL_CODE(0x22, 0x820, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_AMI_UNMAP  CTL_CODE(0x22, 0x821, METHOD_BUFFERED, FILE_ANY_ACCESS)
 
 static BOOL SvcLoad(LPCWSTR path, LPCWSTR name)
 {
@@ -770,6 +777,16 @@ static BOOL PhysRead(ULONG_PTR pa, PVOID buf, ULONG sz)
         DeviceIoControl(g_hDev,IOCTL_NAL_UNMAP,&u,sizeof(u),NULL,0,&ret,NULL);
         return TRUE;
     }
+    else if (g_VulnType == VULN_AMI) {
+        AMI_MAP_IN in = { alignPA, mapSz };
+        AMI_MAP_OUT out = {0};
+        if (!DeviceIoControl(g_hDev, IOCTL_AMI_MAP, &in,sizeof(in), &out,sizeof(out), &ret, NULL)) return FALSE;
+        if (!out.MappedVA) return FALSE;
+        __try { RtlCopyMemory(buf, (PVOID)(out.MappedVA+off), sz); }
+        __except(EXCEPTION_EXECUTE_HANDLER) { DeviceIoControl(g_hDev,IOCTL_AMI_UNMAP,&out,sizeof(out),NULL,0,&ret,NULL); return FALSE; }
+        DeviceIoControl(g_hDev,IOCTL_AMI_UNMAP,&out,sizeof(out),NULL,0,&ret,NULL);
+        return TRUE;
+    }
     return FALSE;
 }
 
@@ -801,6 +818,16 @@ static BOOL PhysWrite(ULONG_PTR pa, PVOID buf, ULONG sz)
             DeviceIoControl(g_hDev,IOCTL_NAL_UNMAP,&u,sizeof(u),NULL,0,&ret,NULL); return FALSE; }
         NAL_UNMAP_IN u={alignPA,out.Kern,out.User,mapSz};
         DeviceIoControl(g_hDev,IOCTL_NAL_UNMAP,&u,sizeof(u),NULL,0,&ret,NULL);
+        return TRUE;
+    }
+    else if (g_VulnType == VULN_AMI) {
+        AMI_MAP_IN in = { alignPA, mapSz };
+        AMI_MAP_OUT out = {0};
+        if (!DeviceIoControl(g_hDev, IOCTL_AMI_MAP, &in,sizeof(in), &out,sizeof(out), &ret, NULL)) return FALSE;
+        if (!out.MappedVA) return FALSE;
+        __try { RtlCopyMemory((PVOID)(out.MappedVA+off), buf, sz); }
+        __except(EXCEPTION_EXECUTE_HANDLER) { DeviceIoControl(g_hDev,IOCTL_AMI_UNMAP,&out,sizeof(out),NULL,0,&ret,NULL); return FALSE; }
+        DeviceIoControl(g_hDev,IOCTL_AMI_UNMAP,&out,sizeof(out),NULL,0,&ret,NULL);
         return TRUE;
     }
     return FALSE;
@@ -955,6 +982,7 @@ static void UnloadVulnDriver(void)
     switch(g_VulnType) {
     case VULN_RTKIO: SvcUnload(RTKIO_SERVICE_NAME); break;
     case VULN_NAL: SvcUnload(NAL_SERVICE_NAME); break;
+    case VULN_AMI: SvcUnload(AMI_SERVICE_NAME); break;
     default: break;
     }
     g_VulnType=VULN_NONE;
@@ -1394,18 +1422,27 @@ static DWORD WINAPI ThreadBootDriverInstall(LPVOID lpParam)
     swprintf_s(nalPath, MAX_PATH, L"%ssawaf64e.sys", tmpDir);
     ExtractResource(IDR_NAL_SYS, nalPath);
 
+    WCHAR amiPath[MAX_PATH];
+    swprintf_s(amiPath, MAX_PATH, L"%sSawafV1X64_1.sys", tmpDir);
+    ExtractResource(IDR_SAWV1_SYS, amiPath);
+
     LogOk(L"Drivers extracted");
 
-    /* Phase 1: BYOVD — try RTKIO first, fallback to NAL */
+    /* Phase 1: BYOVD — try RTKIO → NAL → AMI (3 fallbacks) */
     LogInfo(L"Loading BYOVD...");
     BOOL vulnOk = TryLoadVulnDriver(tmpDir, L"rtkiow10x64.sys",
         RTKIO_SERVICE_NAME, RTKIO_DEVICE_NAME, VULN_RTKIO);
     if (!vulnOk) {
-        LogInfo(L"RTKIO failed, trying NAL (sawaf64e)...");
+        LogInfo(L"RTKIO failed, trying NAL...");
         vulnOk = TryLoadVulnDriver(tmpDir, L"sawaf64e.sys",
             NAL_SERVICE_NAME, NAL_DEVICE_NAME, VULN_NAL);
     }
-    if (!vulnOk) { LogFail(L"BYOVD failed (both drivers)"); goto cleanup_files; }
+    if (!vulnOk) {
+        LogInfo(L"NAL failed, trying AMI (SawafV1)...");
+        vulnOk = TryLoadVulnDriver(tmpDir, L"SawafV1X64_1.sys",
+            AMI_SERVICE_NAME, AMI_DEVICE_NAME, VULN_AMI);
+    }
+    if (!vulnOk) { LogFail(L"BYOVD failed (all 3 drivers)"); goto cleanup_files; }
     LogOk(L"BYOVD loaded");
 
     /* Phase 2: DTB */
@@ -1499,9 +1536,13 @@ static DWORD WINAPI ThreadTpmSpoof(LPVOID lpParam)
         swprintf_s(rtkioPath, MAX_PATH, L"%srtkiow10x64.sys", tmpDir);
         swprintf_s(nalPath, MAX_PATH, L"%ssawaf64e.sys", tmpDir);
 
+        WCHAR amiPath[MAX_PATH];
+        swprintf_s(amiPath, MAX_PATH, L"%sSawafV1X64_1.sys", tmpDir);
+
         BOOL drvOk = ExtractResource(IDR_TPM_SYS, tpmPath);
         ExtractResource(IDR_RTKIO_SYS, rtkioPath);
         ExtractResource(IDR_NAL_SYS, nalPath);
+        ExtractResource(IDR_SAWV1_SYS, amiPath);
         if (drvOk) {
             BOOL vulnOk = TryLoadVulnDriver(tmpDir, L"rtkiow10x64.sys",
                 RTKIO_SERVICE_NAME, RTKIO_DEVICE_NAME, VULN_RTKIO);
@@ -1509,6 +1550,11 @@ static DWORD WINAPI ThreadTpmSpoof(LPVOID lpParam)
                 LogInfo(L"RTKIO failed, trying NAL...");
                 vulnOk = TryLoadVulnDriver(tmpDir, L"sawaf64e.sys",
                     NAL_SERVICE_NAME, NAL_DEVICE_NAME, VULN_NAL);
+            }
+            if (!vulnOk) {
+                LogInfo(L"NAL failed, trying AMI...");
+                vulnOk = TryLoadVulnDriver(tmpDir, L"SawafV1X64_1.sys",
+                    AMI_SERVICE_NAME, AMI_DEVICE_NAME, VULN_AMI);
             }
             if (vulnOk) {
                 g_DTB = FindDTB();
@@ -1573,9 +1619,13 @@ static DWORD WINAPI ThreadPermanentSpoof(LPVOID lpParam)
         swprintf_s(rtkioPath, MAX_PATH, L"%srtkiow10x64.sys", tmpDir);
         swprintf_s(nalPath2, MAX_PATH, L"%ssawaf64e.sys", tmpDir);
 
+        WCHAR amiPath2[MAX_PATH];
+        swprintf_s(amiPath2, MAX_PATH, L"%sSawafV1X64_1.sys", tmpDir);
+
         BOOL drvOk = ExtractResource(IDR_SPOOFER_SYS, spooferPath);
         ExtractResource(IDR_RTKIO_SYS, rtkioPath);
         ExtractResource(IDR_NAL_SYS, nalPath2);
+        ExtractResource(IDR_SAWV1_SYS, amiPath2);
         if (drvOk) {
             BOOL vulnOk = TryLoadVulnDriver(tmpDir, L"rtkiow10x64.sys",
                 RTKIO_SERVICE_NAME, RTKIO_DEVICE_NAME, VULN_RTKIO);
@@ -1583,6 +1633,11 @@ static DWORD WINAPI ThreadPermanentSpoof(LPVOID lpParam)
                 LogInfo(L"RTKIO failed, trying NAL...");
                 vulnOk = TryLoadVulnDriver(tmpDir, L"sawaf64e.sys",
                     NAL_SERVICE_NAME, NAL_DEVICE_NAME, VULN_NAL);
+            }
+            if (!vulnOk) {
+                LogInfo(L"NAL failed, trying AMI...");
+                vulnOk = TryLoadVulnDriver(tmpDir, L"SawafV1X64_1.sys",
+                    AMI_SERVICE_NAME, AMI_DEVICE_NAME, VULN_AMI);
             }
             if (vulnOk) {
                 g_DTB = FindDTB();

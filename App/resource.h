@@ -5,6 +5,7 @@
 #define IDR_RTKIO_SYS       102
 #define IDR_NAL_SYS         103
 #define IDR_TPM_SYS         104
+#define IDR_SAWV1_SYS       106
 #define IDR_AVATAR          105
 
 /* Menu / control IDs */
