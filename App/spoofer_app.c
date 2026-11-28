@@ -808,6 +808,35 @@ static BOOL SvcCreateBootDriver(LPCWSTR driverPath, LPCWSTR serviceName)
 static BOOL g_PhysDbg = TRUE;
 static DWORD g_ProbesDoneFor = 0xFFFF;
 
+static void CheckHVCIStatus(void)
+{
+    HKEY hk; DWORD val=0, sz=sizeof(val);
+    BOOL vbsOn=FALSE, hvciOn=FALSE;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\DeviceGuard", 0, KEY_READ, &hk)==ERROR_SUCCESS) {
+        if (RegQueryValueExW(hk, L"EnableVirtualizationBasedSecurity", NULL, NULL, (LPBYTE)&val, &sz)==ERROR_SUCCESS && val)
+            vbsOn = TRUE;
+        RegCloseKey(hk);
+    }
+    val=0; sz=sizeof(val);
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\DeviceGuard\\Scenarios\\HypervisorEnforcedCodeIntegrity", 0, KEY_READ, &hk)==ERROR_SUCCESS) {
+        if (RegQueryValueExW(hk, L"Enabled", NULL, NULL, (LPBYTE)&val, &sz)==ERROR_SUCCESS && val)
+            hvciOn = TRUE;
+        RegCloseKey(hk);
+    }
+    if (vbsOn || hvciOn) {
+        LogFail(L"HVCI/VBS DETECTED! VBS=%d HVCI=%d — ini yang memblokir physical memory mapping!", vbsOn, hvciOn);
+        LogInfo(L"FIX: Jalankan CMD sebagai Admin:");
+        LogInfo(L"  bcdedit /set hypervisorlaunchtype off");
+        LogInfo(L"  bcdedit /set vsmlaunchtype off");
+        LogInfo(L"  Lalu RESTART PC");
+    } else {
+        LogInfo(L"Registry: VBS=off HVCI=off, tapi hypervisor mungkin masih aktif dari boot");
+        LogInfo(L"FIX: Jalankan CMD sebagai Admin:");
+        LogInfo(L"  bcdedit /set hypervisorlaunchtype off");
+        LogInfo(L"  Lalu RESTART PC");
+    }
+}
+
 static void ProbeDriverIoctls(void)
 {
     if (g_ProbesDoneFor == (DWORD)g_VulnType) return;
@@ -2152,7 +2181,7 @@ static DWORD WINAPI ThreadTpmSpoof(LPVOID lpParam)
                     UnloadVulnDriver();
             } else {
                 LogFail(L"[6/6] All BYOVD drivers failed PhysRead — registry-only TPM spoof");
-                LogInfo(L"TIP: Check Core Isolation > Memory Integrity in Windows Security");
+                CheckHVCIStatus();
             }
         }
         DeleteFileW(tpmPath);
@@ -2272,7 +2301,7 @@ static DWORD WINAPI ThreadPermanentSpoof(LPVOID lpParam)
                     UnloadVulnDriver();
             } else {
                 LogFail(L"[3/9] All BYOVD drivers failed PhysRead — registry-only spoof");
-                LogInfo(L"TIP: Check Core Isolation > Memory Integrity in Windows Security");
+                CheckHVCIStatus();
             }
         }
         DeleteFileW(spooferPath);
