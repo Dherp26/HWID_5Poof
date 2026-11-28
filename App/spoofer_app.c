@@ -1542,15 +1542,23 @@ static DWORD WINAPI ThreadTpmSpoof(LPVOID lpParam)
     LogInfo(L"TPM Spoof starting...");
     LogInfo(L"[1/6] SeedInit...");
     SeedInit();
+    LogOk(L"[1/6] SeedInit done");
     LogInfo(L"[2/6] LoadSpoofConfig...");
-    if (!LoadSpoofConfig()) { GenerateSpoofConfig(); SaveSpoofConfig(); }
-
+    if (!LoadSpoofConfig()) {
+        LogInfo(L"[2/6] No saved config, generating new...");
+        GenerateSpoofConfig();
+        SaveSpoofConfig();
+    }
+    LogOk(L"[2/6] Config ready");
     LogInfo(L"[3/6] SpoofSmbiosRegistry...");
     SpoofSmbiosRegistry();
+    LogOk(L"[3/6] SMBIOS done");
     LogInfo(L"[4/6] SpoofBiosRegistry...");
     SpoofBiosRegistry();
+    LogOk(L"[4/6] BIOS done");
     LogInfo(L"[5/6] SpoofSecureBootRegistry...");
     SpoofSecureBootRegistry();
+    LogOk(L"[5/6] SecureBoot done");
     LogInfo(L"[6/6] Installing TPM driver...");
 
     /* Try installing TPM boot driver if embedded */
@@ -2238,13 +2246,17 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
         case HIT_TOGGLE_ETH:   g_EthSpoof=!g_EthSpoof; InvalidateRect(hWnd,NULL,FALSE); break;
         case HIT_TOGGLE_GPU:   g_GpuSpoof=!g_GpuSpoof; InvalidateRect(hWnd,NULL,FALSE); break;
         case HIT_BTN_SEED_RAND: {
-            g_SeedLoaded = FALSE;
-            HKEY hKey;
-            if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,SEED_REG_PATH,0,KEY_WRITE,&hKey)==ERROR_SUCCESS) {
-                RegDeleteValueW(hKey,L"Seed"); RegCloseKey(hKey); }
-            RegDeleteKeyW(HKEY_LOCAL_MACHINE, CONFIG_REG_PATH);
-            SeedInit();
-            LogOk(L"New seed: %s", g_SeedText);
+            __try {
+                g_SeedLoaded = FALSE;
+                HKEY hKey;
+                if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,SEED_REG_PATH,0,KEY_WRITE,&hKey)==ERROR_SUCCESS) {
+                    RegDeleteValueW(hKey,L"Seed"); RegCloseKey(hKey); }
+                RegDeleteKeyW(HKEY_LOCAL_MACHINE, CONFIG_REG_PATH);
+                SeedInit();
+                LogOk(L"New seed: %s", g_SeedText);
+            } __except(EXCEPTION_EXECUTE_HANDLER) {
+                LogFail(L"Seed Random crashed (0x%08X)", GetExceptionCode());
+            }
             InvalidateRect(hWnd,NULL,FALSE);
             break;
         }
@@ -2253,7 +2265,11 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
             InvalidateRect(hWnd,NULL,FALSE);
             break;
         case HIT_MOBO_SELECT:
-            if (!g_MoboLocked) ShowMoboDialog();
+            if (!g_MoboLocked) {
+                __try { ShowMoboDialog(); } __except(EXCEPTION_EXECUTE_HANDLER) {
+                    LogFail(L"Mobo dialog crashed (0x%08X)", GetExceptionCode());
+                }
+            }
             break;
         case HIT_BTN_CLEANUP:
             if (!g_CleanupRunning) {
@@ -2262,7 +2278,9 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
             }
             break;
         case HIT_BTN_CHECK_HWID:
-            ReadHwidInfo();
+            __try { ReadHwidInfo(); } __except(EXCEPTION_EXECUTE_HANDLER) {
+                LogFail(L"Check HWID crashed (0x%08X)", GetExceptionCode());
+            }
             InvalidateRect(hWnd,NULL,FALSE);
             break;
         case HIT_BTN_UNINSTALL2: {
