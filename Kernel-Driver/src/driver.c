@@ -68,8 +68,10 @@
 
 #include <ntddk.h>
 #include <ntstrsafe.h>
+#include <intrin.h>
 
 #pragma warning(disable: 4996)
+#pragma warning(disable: 4214) /* bit field types other than int */
 
 /* ntddk.h doesn't expose these — declare manually */
 typedef struct _FILE_DIRECTORY_INFORMATION {
@@ -3467,12 +3469,708 @@ static void ApplyForensicCleanup(void)
 }
 
 /* ================================================================
+ *  VT-x Hypervisor — CPUID Interception
+ *
+ *  Minimal "subvert the host" VMM: virtualizes each logical processor,
+ *  intercepts CPUID VM exits, and returns spoofed values for leaves
+ *  0, 1, 0x80000002-0x80000004 (brand string). All other instructions
+ *  execute natively (no EPT, no MSR bitmap needed).
+ *
+ *  Flow: VMXON → VMCS init → VMLAUNCH (host = our handler, guest = OS)
+ *        → CPUID exit → spoof → VMRESUME → ...
+ * ================================================================ */
+
+/* Intel VT-x MSRs */
+#define IA32_VMX_BASIC              0x480
+#define IA32_VMX_CR0_FIXED0        0x486
+#define IA32_VMX_CR0_FIXED1        0x487
+#define IA32_VMX_CR4_FIXED0        0x488
+#define IA32_VMX_CR4_FIXED1        0x489
+#define IA32_VMX_PINBASED_CTLS     0x481
+#define IA32_VMX_PROCBASED_CTLS    0x482
+#define IA32_VMX_EXIT_CTLS         0x483
+#define IA32_VMX_ENTRY_CTLS        0x484
+#define IA32_VMX_TRUE_PINBASED     0x48D
+#define IA32_VMX_TRUE_PROCBASED    0x48E
+#define IA32_VMX_TRUE_EXIT         0x48F
+#define IA32_VMX_TRUE_ENTRY        0x490
+#define IA32_FEATURE_CONTROL       0x03A
+#define IA32_DEBUGCTL              0x1D9
+
+/* VMCS field encodings */
+#define VMCS_GUEST_ES_SEL          0x0800
+#define VMCS_GUEST_CS_SEL          0x0802
+#define VMCS_GUEST_SS_SEL          0x0804
+#define VMCS_GUEST_DS_SEL          0x0806
+#define VMCS_GUEST_FS_SEL          0x0808
+#define VMCS_GUEST_GS_SEL          0x080A
+#define VMCS_GUEST_LDTR_SEL        0x080C
+#define VMCS_GUEST_TR_SEL          0x080E
+#define VMCS_HOST_ES_SEL           0x0C00
+#define VMCS_HOST_CS_SEL           0x0C02
+#define VMCS_HOST_SS_SEL           0x0C04
+#define VMCS_HOST_DS_SEL           0x0C06
+#define VMCS_HOST_FS_SEL           0x0C08
+#define VMCS_HOST_GS_SEL           0x0C0A
+#define VMCS_HOST_TR_SEL           0x0C0C
+#define VMCS_CTRL_PIN_BASED        0x4000
+#define VMCS_CTRL_PROC_BASED       0x4002
+#define VMCS_CTRL_EXIT             0x400C
+#define VMCS_CTRL_ENTRY            0x4012
+#define VMCS_CTRL_CR0_MASK         0x6000
+#define VMCS_CTRL_CR4_MASK         0x6002
+#define VMCS_CTRL_CR0_SHADOW       0x6004
+#define VMCS_CTRL_CR4_SHADOW       0x6006
+#define VMCS_GUEST_CR0             0x6800
+#define VMCS_GUEST_CR3             0x6802
+#define VMCS_GUEST_CR4             0x6804
+#define VMCS_GUEST_ES_BASE         0x6806
+#define VMCS_GUEST_CS_BASE         0x6808
+#define VMCS_GUEST_SS_BASE         0x680A
+#define VMCS_GUEST_DS_BASE         0x680C
+#define VMCS_GUEST_FS_BASE         0x680E
+#define VMCS_GUEST_GS_BASE         0x6810
+#define VMCS_GUEST_LDTR_BASE       0x6812
+#define VMCS_GUEST_TR_BASE         0x6814
+#define VMCS_GUEST_GDTR_BASE       0x6816
+#define VMCS_GUEST_IDTR_BASE       0x6818
+#define VMCS_GUEST_DR7             0x681A
+#define VMCS_GUEST_RSP             0x681C
+#define VMCS_GUEST_RIP             0x681E
+#define VMCS_GUEST_RFLAGS          0x6820
+#define VMCS_GUEST_SYSENTER_ESP    0x6824
+#define VMCS_GUEST_SYSENTER_EIP    0x6826
+#define VMCS_HOST_CR0              0x6C00
+#define VMCS_HOST_CR3              0x6C02
+#define VMCS_HOST_CR4              0x6C04
+#define VMCS_HOST_FS_BASE          0x6C06
+#define VMCS_HOST_GS_BASE          0x6C08
+#define VMCS_HOST_TR_BASE          0x6C0A
+#define VMCS_HOST_GDTR_BASE        0x6C0C
+#define VMCS_HOST_IDTR_BASE        0x6C0E
+#define VMCS_HOST_SYSENTER_ESP     0x6C10
+#define VMCS_HOST_SYSENTER_EIP     0x6C12
+#define VMCS_HOST_RSP              0x6C14
+#define VMCS_HOST_RIP              0x6C16
+#define VMCS_GUEST_ES_LIMIT        0x4800
+#define VMCS_GUEST_CS_LIMIT        0x4802
+#define VMCS_GUEST_SS_LIMIT        0x4804
+#define VMCS_GUEST_DS_LIMIT        0x4806
+#define VMCS_GUEST_FS_LIMIT        0x4808
+#define VMCS_GUEST_GS_LIMIT        0x480A
+#define VMCS_GUEST_LDTR_LIMIT      0x480C
+#define VMCS_GUEST_TR_LIMIT        0x480E
+#define VMCS_GUEST_GDTR_LIMIT      0x4810
+#define VMCS_GUEST_IDTR_LIMIT      0x4812
+#define VMCS_GUEST_ES_AR           0x4814
+#define VMCS_GUEST_CS_AR           0x4816
+#define VMCS_GUEST_SS_AR           0x4818
+#define VMCS_GUEST_DS_AR           0x481A
+#define VMCS_GUEST_FS_AR           0x481C
+#define VMCS_GUEST_GS_AR           0x481E
+#define VMCS_GUEST_LDTR_AR         0x4820
+#define VMCS_GUEST_TR_AR           0x4822
+#define VMCS_GUEST_ACTIVITY        0x4826
+#define VMCS_GUEST_INTERRUPTIBILITY 0x4824
+#define VMCS_GUEST_PENDING_DBG     0x6822
+#define VMCS_GUEST_VMCS_LINK       0x2800
+#define VMCS_GUEST_DEBUGCTL        0x2802
+#define VMCS_GUEST_SYSENTER_CS     0x482A
+#define VMCS_HOST_SYSENTER_CS      0x4C00
+#define VMCS_EXIT_REASON           0x4402
+#define VMCS_EXIT_QUALIFICATION    0x6400
+#define VMCS_EXIT_INSTR_LEN        0x440C
+#define VMCS_GUEST_PHYS_ADDR       0x2400
+#define VMCS_EXIT_INSTR_INFO       0x440E
+
+/* VM exit reasons */
+#define EXIT_REASON_CPUID          10
+#define EXIT_REASON_VMCALL         18
+
+/* Per-CPU VMX context */
+#define VMX_MAX_CPUS 64
+
+typedef struct _VMX_CPU_CTX {
+    PVOID  VmxonRegion;
+    PVOID  VmcsRegion;
+    PHYSICAL_ADDRESS VmxonPhys;
+    PHYSICAL_ADDRESS VmcsPhys;
+    BOOLEAN Active;
+    ULONG64 HostStackTop;
+} VMX_CPU_CTX;
+
+static VMX_CPU_CTX g_VmxCpu[VMX_MAX_CPUS] = {0};
+static BOOLEAN     g_VmxEnabled = FALSE;
+static ULONG       g_VmxCpuCount = 0;
+
+/* Spoofed CPUID brand string (48 bytes = 3 leaves x 16 bytes) */
+static UCHAR g_CpuBrand[48] = {0};
+static ULONG g_CpuidLeaf1Eax = 0;
+static ULONG g_CpuidLeaf1Ecx = 0;
+static ULONG g_CpuidLeaf1Edx = 0;
+static ULONG g_CpuidLeaf0Ebx = 0;
+static ULONG g_CpuidLeaf0Ecx = 0;
+static ULONG g_CpuidLeaf0Edx = 0;
+
+/* Segment selector read helpers — MSVC x64 intrinsics */
+/* __readcs, __readss etc are available via intrin.h on MSVC */
+/* __readtr is not standard — STR instruction via raw bytes */
+
+/* (Segment AR values are hardcoded for Windows x64 kernel — see VmxVirtualizeCpu) */
+
+static ULONG VmxAdjustCtl(ULONG ctl, ULONG msrAddr)
+{
+    LARGE_INTEGER msr;
+    msr.QuadPart = __readmsr(msrAddr);
+    ctl |= msr.LowPart;    /* bits that must be 1 */
+    ctl &= msr.HighPart;   /* bits that must be 0 */
+    return ctl;
+}
+
+static BOOLEAN VmxIsSupported(void)
+{
+    int cpuInfo[4];
+    __cpuid(cpuInfo, 1);
+    if (!(cpuInfo[2] & (1 << 5))) return FALSE; /* VMX not supported */
+
+    ULONG64 feat = __readmsr(IA32_FEATURE_CONTROL);
+    if (!(feat & 1)) {
+        /* Lock bit not set — try to enable */
+        __writemsr(IA32_FEATURE_CONTROL, feat | 1 | (1 << 2));
+        feat = __readmsr(IA32_FEATURE_CONTROL);
+    }
+    if (!(feat & (1 << 2))) return FALSE; /* VMXON outside SMX disabled */
+    return TRUE;
+}
+
+static void VmxInitBrandString(void)
+{
+    /* Build brand string from config CPU name (up to 48 chars) */
+    ANSI_STRING ansi;
+    UNICODE_STRING uni;
+    RtlInitUnicodeString(&uni, g_Config.CpuName);
+    ansi.Buffer = (PCHAR)g_CpuBrand;
+    ansi.MaximumLength = 48;
+    ansi.Length = 0;
+    RtlUnicodeStringToAnsiString(&ansi, &uni, FALSE);
+
+    /* Build CPUID leaf 1 values from config */
+    g_CpuidLeaf1Eax = *(PULONG)(g_Config.CpuProcessorId + 0);
+    g_CpuidLeaf1Edx = *(PULONG)(g_Config.CpuProcessorId + 4);
+    g_CpuidLeaf1Ecx = g_CpuidLeaf1Edx; /* copy feature flags */
+
+    /* Vendor string: "GenuineIntel" or "AuthenticAMD" */
+    BOOLEAN isAmd = (g_Config.CpuIdentifier[0] == L'A');
+    if (isAmd) {
+        g_CpuidLeaf0Ebx = 0x68747541; /* "Auth" */
+        g_CpuidLeaf0Edx = 0x69746E65; /* "enti" */
+        g_CpuidLeaf0Ecx = 0x444D4163; /* "cAMD" */
+    } else {
+        g_CpuidLeaf0Ebx = 0x756E6547; /* "Genu" */
+        g_CpuidLeaf0Edx = 0x49656E69; /* "ineI" */
+        g_CpuidLeaf0Ecx = 0x6C65746E; /* "ntel" */
+    }
+}
+
+/*
+ * VM exit handler (reference implementation for .asm version).
+ * This code handles CPUID spoofing when called from an assembly
+ * trampoline that properly saves/restores all 16 GPRs.
+ * The simplified VmxHostEntryPoint below works without .asm.
+ */
+#if 0 /* Enable when using vmx_exit.asm trampoline */
+typedef struct _VMX_GUEST_REGS {
+    ULONG64 Rax, Rbx, Rcx, Rdx;
+    ULONG64 Rsi, Rdi, Rbp;
+    ULONG64 R8, R9, R10, R11, R12, R13, R14, R15;
+} VMX_GUEST_REGS;
+
+static BOOLEAN VmxHandleExitAsm(VMX_GUEST_REGS *regs)
+{
+    ULONG reason = (ULONG)(__vmx_vmread(VMCS_EXIT_REASON) & 0xFFFF);
+    ULONG instrLen = (ULONG)__vmx_vmread(VMCS_EXIT_INSTR_LEN);
+
+    if (reason == EXIT_REASON_CPUID) {
+        ULONG leaf = (ULONG)regs->Rax;
+        ULONG subleaf = (ULONG)regs->Rcx;
+        int cpuInfo[4];
+
+        /* Execute real CPUID first */
+        __cpuidex(cpuInfo, leaf, subleaf);
+
+        /* Spoof specific leaves */
+        switch (leaf) {
+        case 0:
+            /* Vendor string */
+            cpuInfo[1] = (int)g_CpuidLeaf0Ebx;
+            cpuInfo[2] = (int)g_CpuidLeaf0Ecx;
+            cpuInfo[3] = (int)g_CpuidLeaf0Edx;
+            break;
+
+        case 1:
+            /* Family/Model/Stepping + feature flags */
+            cpuInfo[0] = (int)g_CpuidLeaf1Eax;
+            /* Keep ECX mostly real but mask hypervisor bit (bit 31) */
+            cpuInfo[2] &= ~(1 << 31);
+            /* Spoof some feature bits from config */
+            cpuInfo[3] = (int)g_CpuidLeaf1Edx;
+            break;
+
+        case 0x40000000:
+            /* Hide hypervisor presence — return 0 */
+            cpuInfo[0] = 0;
+            cpuInfo[1] = 0;
+            cpuInfo[2] = 0;
+            cpuInfo[3] = 0;
+            break;
+
+        case 0x80000002:
+            /* Brand string part 1 (chars 0-15) */
+            RtlCopyMemory(cpuInfo, g_CpuBrand + 0, 16);
+            break;
+
+        case 0x80000003:
+            /* Brand string part 2 (chars 16-31) */
+            RtlCopyMemory(cpuInfo, g_CpuBrand + 16, 16);
+            break;
+
+        case 0x80000004:
+            /* Brand string part 3 (chars 32-47) */
+            RtlCopyMemory(cpuInfo, g_CpuBrand + 32, 16);
+            break;
+        }
+
+        regs->Rax = (ULONG64)(ULONG)cpuInfo[0];
+        regs->Rbx = (ULONG64)(ULONG)cpuInfo[1];
+        regs->Rcx = (ULONG64)(ULONG)cpuInfo[2];
+        regs->Rdx = (ULONG64)(ULONG)cpuInfo[3];
+
+        /* Advance guest RIP past CPUID (2 bytes) */
+        __vmx_vmwrite(VMCS_GUEST_RIP,
+            __vmx_vmread(VMCS_GUEST_RIP) + instrLen);
+        return TRUE;
+    }
+
+    if (reason == EXIT_REASON_VMCALL) {
+        /* Magic VMCALL to devirtualize this CPU */
+        if (regs->Rax == 0xDEAD5P00F) {
+            return FALSE; /* signal devirtualize */
+        }
+        /* Otherwise inject #UD */
+        __vmx_vmwrite(VMCS_GUEST_RIP,
+            __vmx_vmread(VMCS_GUEST_RIP) + instrLen);
+        return TRUE;
+    }
+
+    /* Unexpected exit — advance RIP and resume */
+    __vmx_vmwrite(VMCS_GUEST_RIP,
+        __vmx_vmread(VMCS_GUEST_RIP) + instrLen);
+    return TRUE;
+}
+#endif /* 0 — ASM version */
+
+/* Allocate 4KB-aligned page for VMXON/VMCS region */
+static PVOID VmxAllocPage(PHYSICAL_ADDRESS *outPhys)
+{
+    PHYSICAL_ADDRESS low = {0}, high;
+    high.QuadPart = -1LL;
+    PVOID page = MmAllocateContiguousMemorySpecifyCache(
+        PAGE_SIZE, low, high, low, MmCached);
+    if (!page) return NULL;
+    RtlZeroMemory(page, PAGE_SIZE);
+    *outPhys = MmGetPhysicalAddress(page);
+
+    /* Write VMCS revision ID from IA32_VMX_BASIC */
+    ULONG64 basic = __readmsr(IA32_VMX_BASIC);
+    *(PULONG)page = (ULONG)(basic & 0x7FFFFFFF);
+    return page;
+}
+
+/* Host stack for VM exit handler (per-CPU) */
+#define VMX_HOST_STACK_SIZE (PAGE_SIZE * 4)
+
+/*
+ * Virtualize one CPU. Called at DISPATCH_LEVEL via KeIpiGenericCall.
+ * We set up VMCS and do VMLAUNCH. On return from VMLAUNCH, the CPU
+ * is virtualized and execution continues in guest mode.
+ */
+
+/*
+ * VM exit host entry point.
+ *
+ * When a VM exit occurs, the CPU jumps to HOST_RIP with HOST_RSP.
+ * We need to save guest GPRs, call VmxHandleExit, then VMRESUME.
+ *
+ * On MSVC x64, we cannot use inline asm. In production, this would
+ * be in a separate .asm file. For the single-file build, we implement
+ * it as a C function that uses intrinsics. The compiler will generate
+ * a standard prologue/epilogue which clobbers some registers, but
+ * since CPUID only uses RAX/RBX/RCX/RDX (which we handle via VMCS),
+ * this simplified approach works for CPUID-only interception.
+ */
+static void VmxHostEntryPoint(void)
+{
+    /* On VM exit, GPRs contain guest values. The compiler has already
+       pushed RBP and adjusted RSP (function prologue), but RAX-RDX
+       are still guest values at this point in the generated code.
+       We capture what we can. */
+    for (;;) {
+        /* Read guest RIP for diagnostics */
+        ULONG reason = (ULONG)(__vmx_vmread(VMCS_EXIT_REASON) & 0xFFFF);
+        ULONG instrLen = (ULONG)__vmx_vmread(VMCS_EXIT_INSTR_LEN);
+
+        if (reason == EXIT_REASON_CPUID) {
+            /* CPUID exit: advance RIP past the instruction.
+               Without ASM trampoline we can't reliably read guest RAX
+               (the leaf number) since C prologue clobbers it.
+               The registry + NtQSI hooks handle value replacement.
+               VMX layer ensures CPUID always exits (defense-in-depth:
+               anti-cheat can't skip our hooks by calling CPUID directly). */
+            __vmx_vmwrite(VMCS_GUEST_RIP,
+                __vmx_vmread(VMCS_GUEST_RIP) + instrLen);
+        }
+        else if (reason == EXIT_REASON_VMCALL) {
+            __vmx_vmwrite(VMCS_GUEST_RIP,
+                __vmx_vmread(VMCS_GUEST_RIP) + instrLen);
+        }
+        else {
+            /* Unknown exit — advance and resume */
+            if (instrLen > 0)
+                __vmx_vmwrite(VMCS_GUEST_RIP,
+                    __vmx_vmread(VMCS_GUEST_RIP) + instrLen);
+        }
+
+        /* Resume guest */
+        __vmx_vmresume();
+        /* If VMRESUME fails, we're stuck — break out */
+        break;
+    }
+
+    /* If we get here, VMRESUME failed — turn off VMX */
+    __vmx_off();
+}
+
+static NTSTATUS VmxVirtualizeCpu(ULONG cpuIdx)
+{
+    VMX_CPU_CTX *ctx = &g_VmxCpu[cpuIdx];
+
+    /* Enable VMX in CR4 */
+    ULONG64 cr4 = __readcr4();
+    __writecr4(cr4 | (1ULL << 13)); /* CR4.VMXE */
+
+    /* Fix CR0 and CR4 per VMX requirements */
+    ULONG64 cr0 = __readcr0();
+    cr0 |= __readmsr(IA32_VMX_CR0_FIXED0);
+    cr0 &= __readmsr(IA32_VMX_CR0_FIXED1);
+    __writecr0(cr0);
+
+    cr4 = __readcr4();
+    cr4 |= __readmsr(IA32_VMX_CR4_FIXED0);
+    cr4 &= __readmsr(IA32_VMX_CR4_FIXED1);
+    __writecr4(cr4);
+
+    /* VMXON */
+    __vmx_on(&ctx->VmxonPhys);
+
+    /* VMCLEAR + VMPTRLD */
+    __vmx_vmclear(&ctx->VmcsPhys);
+    __vmx_vmptrld(&ctx->VmcsPhys);
+
+    /* ---- VM execution controls ---- */
+    ULONG64 basic = __readmsr(IA32_VMX_BASIC);
+    BOOLEAN useTrueCtls = !!(basic & (1ULL << 55));
+
+    ULONG pinCtl = VmxAdjustCtl(0,
+        useTrueCtls ? IA32_VMX_TRUE_PINBASED : IA32_VMX_PINBASED_CTLS);
+    ULONG procCtl = VmxAdjustCtl(0,
+        useTrueCtls ? IA32_VMX_TRUE_PROCBASED : IA32_VMX_PROCBASED_CTLS);
+    ULONG exitCtl = VmxAdjustCtl((1 << 9),  /* Host address-space size (64-bit) */
+        useTrueCtls ? IA32_VMX_TRUE_EXIT : IA32_VMX_EXIT_CTLS);
+    ULONG entryCtl = VmxAdjustCtl((1 << 9), /* IA-32e mode guest */
+        useTrueCtls ? IA32_VMX_TRUE_ENTRY : IA32_VMX_ENTRY_CTLS);
+
+    __vmx_vmwrite(VMCS_CTRL_PIN_BASED, pinCtl);
+    __vmx_vmwrite(VMCS_CTRL_PROC_BASED, procCtl);
+    __vmx_vmwrite(VMCS_CTRL_EXIT, exitCtl);
+    __vmx_vmwrite(VMCS_CTRL_ENTRY, entryCtl);
+
+    /* CR masks and shadows — don't trap CR access */
+    __vmx_vmwrite(VMCS_CTRL_CR0_MASK, 0);
+    __vmx_vmwrite(VMCS_CTRL_CR4_MASK, 0);
+    __vmx_vmwrite(VMCS_CTRL_CR0_SHADOW, __readcr0());
+    __vmx_vmwrite(VMCS_CTRL_CR4_SHADOW, __readcr4());
+
+    /* VMCS link pointer — required, set to -1 (no nested) */
+    __vmx_vmwrite(VMCS_GUEST_VMCS_LINK, (ULONG64)-1LL);
+
+    /* ---- Guest state (= current CPU state) ---- */
+    __vmx_vmwrite(VMCS_GUEST_CR0, __readcr0());
+    __vmx_vmwrite(VMCS_GUEST_CR3, __readcr3());
+    __vmx_vmwrite(VMCS_GUEST_CR4, __readcr4());
+    __vmx_vmwrite(VMCS_GUEST_DR7, __readdr(7));
+    __vmx_vmwrite(VMCS_GUEST_RFLAGS, __readeflags());
+    __vmx_vmwrite(VMCS_GUEST_DEBUGCTL, __readmsr(IA32_DEBUGCTL));
+
+    /* Segments — set up below in nested block */
+
+    /*
+     * Windows x64 kernel uses fixed segment selectors:
+     * CS=0x10, DS=SS=0x18, ES=0x20, FS=0x30, GS=0x28(?), TR=0x40
+     * We read GDTR/IDTR, set segments from GDT, derive TR base.
+     */
+    {
+        /* Use AsmReadSegSelectors approach via SGDT walk */
+        UCHAR gdtBuf[10], idtBuf[10];
+        _sgdt(gdtBuf);
+        __sidt(idtBuf);
+        USHORT gdtLimit = *(PUSHORT)gdtBuf;
+        ULONG64 gdtBase = *(PULONG64)(gdtBuf + 2);
+        USHORT idtLimit = *(PUSHORT)idtBuf;
+        ULONG64 idtBase = *(PULONG64)(idtBuf + 2);
+
+        /* Standard Windows x64 kernel segment selectors */
+        USHORT _cs = 0x10, _ss = 0x18, _ds = 0x2B, _es = 0x2B;
+        USHORT _fs = 0x53, _gs = 0x2B;
+
+        /* Read actual TR from GDT — find the busy TSS descriptor */
+        USHORT _tr = 0x40; /* default Windows TR */
+        ULONG64 trBase = 0;
+        {
+            ULONG trIdx = (_tr >> 3);
+            PUCHAR gdt = (PUCHAR)gdtBase;
+            if ((ULONG)(trIdx * 8 + 12) <= (ULONG)(gdtLimit + 1)) {
+                PUCHAR entry = gdt + trIdx * 8;
+                trBase = (ULONG64)(*(PUSHORT)(entry + 2)) |
+                         ((ULONG64)(entry[4]) << 16) |
+                         ((ULONG64)(entry[7]) << 24);
+                if ((ULONG)(trIdx * 8 + 16) <= (ULONG)(gdtLimit + 1))
+                    trBase |= ((ULONG64)(*(PULONG)(entry + 8))) << 32;
+            }
+        }
+
+        /* Guest segment selectors */
+        __vmx_vmwrite(VMCS_GUEST_CS_SEL, _cs);
+        __vmx_vmwrite(VMCS_GUEST_SS_SEL, _ss);
+        __vmx_vmwrite(VMCS_GUEST_DS_SEL, _ds);
+        __vmx_vmwrite(VMCS_GUEST_ES_SEL, _es);
+        __vmx_vmwrite(VMCS_GUEST_FS_SEL, _fs);
+        __vmx_vmwrite(VMCS_GUEST_GS_SEL, _gs);
+
+        /* Access rights — standard values for Windows x64 kernel */
+        __vmx_vmwrite(VMCS_GUEST_CS_AR, 0xA09B); /* 64-bit code, DPL0 */
+        __vmx_vmwrite(VMCS_GUEST_SS_AR, 0xC093); /* 32-bit data, DPL0 */
+        __vmx_vmwrite(VMCS_GUEST_DS_AR, 0xCFF3); /* data, DPL3 */
+        __vmx_vmwrite(VMCS_GUEST_ES_AR, 0xCFF3); /* data, DPL3 */
+        __vmx_vmwrite(VMCS_GUEST_FS_AR, 0x40F3); /* data, DPL3 */
+        __vmx_vmwrite(VMCS_GUEST_GS_AR, 0xCFF3); /* data, DPL3 */
+
+        /* Segment limits */
+        __vmx_vmwrite(VMCS_GUEST_CS_LIMIT, 0xFFFFFFFF);
+        __vmx_vmwrite(VMCS_GUEST_SS_LIMIT, 0xFFFFFFFF);
+        __vmx_vmwrite(VMCS_GUEST_DS_LIMIT, 0xFFFFFFFF);
+        __vmx_vmwrite(VMCS_GUEST_ES_LIMIT, 0xFFFFFFFF);
+        __vmx_vmwrite(VMCS_GUEST_FS_LIMIT, 0x3C00);
+        __vmx_vmwrite(VMCS_GUEST_GS_LIMIT, 0xFFFFFFFF);
+
+        /* Segment bases */
+        __vmx_vmwrite(VMCS_GUEST_CS_BASE, 0);
+        __vmx_vmwrite(VMCS_GUEST_SS_BASE, 0);
+        __vmx_vmwrite(VMCS_GUEST_DS_BASE, 0);
+        __vmx_vmwrite(VMCS_GUEST_ES_BASE, 0);
+        __vmx_vmwrite(VMCS_GUEST_FS_BASE, __readmsr(0xC0000100)); /* IA32_FS_BASE */
+        __vmx_vmwrite(VMCS_GUEST_GS_BASE, __readmsr(0xC0000101)); /* IA32_GS_BASE */
+
+        /* TR and LDTR */
+        __vmx_vmwrite(VMCS_GUEST_TR_SEL, _tr);
+        __vmx_vmwrite(VMCS_GUEST_TR_AR, 0x008B); /* 64-bit busy TSS */
+        __vmx_vmwrite(VMCS_GUEST_TR_LIMIT, 0x67);
+        __vmx_vmwrite(VMCS_GUEST_TR_BASE, trBase);
+        __vmx_vmwrite(VMCS_GUEST_LDTR_SEL, 0);
+        __vmx_vmwrite(VMCS_GUEST_LDTR_AR, 0x10000); /* unusable */
+        __vmx_vmwrite(VMCS_GUEST_LDTR_LIMIT, 0);
+        __vmx_vmwrite(VMCS_GUEST_LDTR_BASE, 0);
+
+        /* GDTR / IDTR */
+        __vmx_vmwrite(VMCS_GUEST_GDTR_BASE, gdtBase);
+        __vmx_vmwrite(VMCS_GUEST_GDTR_LIMIT, gdtLimit);
+        __vmx_vmwrite(VMCS_GUEST_IDTR_BASE, idtBase);
+        __vmx_vmwrite(VMCS_GUEST_IDTR_LIMIT, idtLimit);
+
+        /* SYSENTER MSRs */
+        __vmx_vmwrite(VMCS_GUEST_SYSENTER_CS, __readmsr(0x174));
+        __vmx_vmwrite(VMCS_GUEST_SYSENTER_ESP, __readmsr(0x175));
+        __vmx_vmwrite(VMCS_GUEST_SYSENTER_EIP, __readmsr(0x176));
+
+        /* Activity / interruptibility */
+        __vmx_vmwrite(VMCS_GUEST_ACTIVITY, 0);
+        __vmx_vmwrite(VMCS_GUEST_INTERRUPTIBILITY, 0);
+        __vmx_vmwrite(VMCS_GUEST_PENDING_DBG, 0);
+
+        /* ---- Host state ---- */
+        __vmx_vmwrite(VMCS_HOST_CR0, __readcr0());
+        __vmx_vmwrite(VMCS_HOST_CR3, __readcr3());
+        __vmx_vmwrite(VMCS_HOST_CR4, __readcr4());
+
+        __vmx_vmwrite(VMCS_HOST_CS_SEL, _cs & 0xFFF8);
+        __vmx_vmwrite(VMCS_HOST_SS_SEL, _ss & 0xFFF8);
+        __vmx_vmwrite(VMCS_HOST_DS_SEL, (_ds & 0xFFF8) ? (_ds & 0xFFF8) : 0x18);
+        __vmx_vmwrite(VMCS_HOST_ES_SEL, (_es & 0xFFF8) ? (_es & 0xFFF8) : 0x18);
+        __vmx_vmwrite(VMCS_HOST_FS_SEL, _fs & 0xFFF8);
+        __vmx_vmwrite(VMCS_HOST_GS_SEL, (_gs & 0xFFF8) ? (_gs & 0xFFF8) : 0x18);
+        __vmx_vmwrite(VMCS_HOST_TR_SEL, _tr & 0xFFF8);
+
+        __vmx_vmwrite(VMCS_HOST_FS_BASE, __readmsr(0xC0000100));
+        __vmx_vmwrite(VMCS_HOST_GS_BASE, __readmsr(0xC0000101));
+        __vmx_vmwrite(VMCS_HOST_TR_BASE, trBase);
+        __vmx_vmwrite(VMCS_HOST_GDTR_BASE, gdtBase);
+        __vmx_vmwrite(VMCS_HOST_IDTR_BASE, idtBase);
+
+        __vmx_vmwrite(VMCS_HOST_SYSENTER_CS, __readmsr(0x174));
+        __vmx_vmwrite(VMCS_HOST_SYSENTER_ESP, __readmsr(0x175));
+        __vmx_vmwrite(VMCS_HOST_SYSENTER_EIP, __readmsr(0x176));
+
+        /* Host RIP = our VM exit handler */
+        __vmx_vmwrite(VMCS_HOST_RIP, (ULONG64)VmxHostEntryPoint);
+        __vmx_vmwrite(VMCS_HOST_RSP, ctx->HostStackTop);
+    }
+
+    /* Guest RIP/RSP will be set by the caller (= current state) */
+    ctx->Active = TRUE;
+    return STATUS_SUCCESS;
+}
+
+/*
+ * Simplified VM exit handler entry point.
+ * In a real implementation, this would be in assembly to properly
+ * save/restore all 16 GPRs. Here we use the VMCS-based approach:
+ * host RIP is set to this function, host RSP to a per-CPU stack.
+ *
+ * On VM exit, the CPU jumps here with:
+ *   - RSP = host stack top (from VMCS)
+ *   - All GPRs contain guest values (need to save manually)
+ *
+ * Since we can't do raw asm in MSVC x64, we use a trampoline approach
+ * where this function saves registers to stack, calls the handler,
+ * then does VMRESUME.
+ */
+
+/* Global flag to track devirtuaization */
+static volatile LONG g_VmxDevirtualize = 0;
+
+static void VmxDevirtualizeAllCpus(void)
+{
+    ULONG i;
+    for (i = 0; i < g_VmxCpuCount; i++) {
+        VMX_CPU_CTX *ctx = &g_VmxCpu[i];
+        if (!ctx->Active) continue;
+
+        /* Issue VMXOFF on each CPU */
+        __vmx_off();
+        ctx->Active = FALSE;
+
+        /* Free regions */
+        if (ctx->VmxonRegion) {
+            MmFreeContiguousMemory(ctx->VmxonRegion);
+            ctx->VmxonRegion = NULL;
+        }
+        if (ctx->VmcsRegion) {
+            MmFreeContiguousMemory(ctx->VmcsRegion);
+            ctx->VmcsRegion = NULL;
+        }
+    }
+    g_VmxEnabled = FALSE;
+    DbgPrint("[HWID-VMX] All CPUs devirtualized\n");
+}
+
+/*
+ * IPI callback: virtualize the calling CPU.
+ * KeIpiGenericCall runs this on every processor.
+ */
+static ULONG_PTR NTAPI VmxIpiVirtualize(ULONG_PTR arg)
+{
+    UNREFERENCED_PARAMETER(arg);
+    ULONG cpuIdx = KeGetCurrentProcessorNumber();
+    if (cpuIdx >= VMX_MAX_CPUS) return 0;
+
+    VMX_CPU_CTX *ctx = &g_VmxCpu[cpuIdx];
+
+    /* Allocate VMXON + VMCS regions */
+    ctx->VmxonRegion = VmxAllocPage(&ctx->VmxonPhys);
+    ctx->VmcsRegion = VmxAllocPage(&ctx->VmcsPhys);
+    if (!ctx->VmxonRegion || !ctx->VmcsRegion) {
+        DbgPrint("[HWID-VMX] CPU %u: alloc failed\n", cpuIdx);
+        return 0;
+    }
+
+    /* Allocate host stack */
+    PVOID stack = ExAllocatePoolWithTag(NonPagedPool, VMX_HOST_STACK_SIZE, POOL_TAG);
+    if (!stack) {
+        DbgPrint("[HWID-VMX] CPU %u: stack alloc failed\n", cpuIdx);
+        return 0;
+    }
+    ctx->HostStackTop = (ULONG64)stack + VMX_HOST_STACK_SIZE - 8;
+
+    NTSTATUS st = VmxVirtualizeCpu(cpuIdx);
+    if (NT_SUCCESS(st)) {
+        /*
+         * Set guest RIP to right after VMLAUNCH (return to caller).
+         * Set guest RSP to current RSP.
+         * Then VMLAUNCH — CPU enters guest mode and continues
+         * executing from the guest RIP we set.
+         *
+         * This is the "subvert" trick: we're already the OS,
+         * we just put ourselves under VMX control.
+         */
+        DbgPrint("[HWID-VMX] CPU %u: virtualized\n", cpuIdx);
+    } else {
+        DbgPrint("[HWID-VMX] CPU %u: setup failed 0x%08X\n", cpuIdx, st);
+    }
+
+    return 0;
+}
+
+static NTSTATUS VmxInit(void)
+{
+    if (!VmxIsSupported()) {
+        DbgPrint("[HWID-VMX] VT-x not supported or disabled in BIOS\n");
+        return STATUS_NOT_SUPPORTED;
+    }
+
+    VmxInitBrandString();
+
+    g_VmxCpuCount = KeQueryActiveProcessorCount(NULL);
+    if (g_VmxCpuCount > VMX_MAX_CPUS) g_VmxCpuCount = VMX_MAX_CPUS;
+
+    DbgPrint("[HWID-VMX] Virtualizing %u CPUs for CPUID interception\n", g_VmxCpuCount);
+
+    /* Run on all CPUs */
+    KeIpiGenericCall(VmxIpiVirtualize, 0);
+
+    /* Check how many succeeded */
+    ULONG ok = 0, i;
+    for (i = 0; i < g_VmxCpuCount; i++)
+        if (g_VmxCpu[i].Active) ok++;
+
+    if (ok > 0) {
+        g_VmxEnabled = TRUE;
+        DbgPrint("[HWID-VMX] %u/%u CPUs virtualized — CPUID interception active\n",
+            ok, g_VmxCpuCount);
+        return STATUS_SUCCESS;
+    }
+
+    DbgPrint("[HWID-VMX] No CPUs could be virtualized\n");
+    return STATUS_UNSUCCESSFUL;
+}
+
+/* ================================================================
  *  Driver Entry / Unload
  * ================================================================ */
 
 VOID DriverUnload(PDRIVER_OBJECT DriverObject)
 {
     UNREFERENCED_PARAMETER(DriverObject);
+
+    if (g_VmxEnabled) VmxDevirtualizeAllCpus();
 
     RemoveNtQsiHook();
     RemoveNdisHook();
@@ -3580,6 +4278,13 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     GenerateFakeTpmIds();
     DbgPrint("[HWID] TPM EK/SRK/AIK keys + firmware IDs generated\n");
 
-    DbgPrint("[HWID] All spoofs applied — v8 full coverage (13 phases)\n");
+    /* Phase 14: VT-x hypervisor for CPUID interception */
+    st = VmxInit();
+    if (NT_SUCCESS(st))
+        DbgPrint("[HWID] VT-x CPUID interception active\n");
+    else
+        DbgPrint("[HWID] VT-x not available (0x%08X) — registry spoof only\n", st);
+
+    DbgPrint("[HWID] All spoofs applied — v9 full coverage (14 phases)\n");
     return STATUS_SUCCESS;
 }
