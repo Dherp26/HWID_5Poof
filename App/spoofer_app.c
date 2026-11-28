@@ -370,7 +370,7 @@ static void GenerateSpoofConfig(void)
         hex[22],hex[23],hex[24],hex[25],hex[26],hex[27],hex[28],
         hex[29],hex[30]);
 
-    WCHAR cn[9]; for (int i=0;i<8;i++) cn[i]=(WCHAR)RandAlphaNum(); cn[8]=L'\0';
+    WCHAR cn[8]; for (int i=0;i<7;i++) cn[i]=(WCHAR)RandAlphaNum(); cn[7]=L'\0';
     swprintf_s(g_Config.ComputerName,16,L"DESKTOP-%s",cn);
 
     swprintf_s(g_Config.ProductId,24, L"%05u-%05u-%05u-%05u",
