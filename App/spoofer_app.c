@@ -762,6 +762,8 @@ static BOOL SvcCreateBootDriver(LPCWSTR driverPath, LPCWSTR serviceName)
     return ok;
 }
 
+static BOOL g_PhysDbg = TRUE;
+
 static BOOL PhysRead(ULONG_PTR pa, PVOID buf, ULONG sz)
 {
     ULONG mapSz = (sz+0xFFF)&~0xFFF;
@@ -772,34 +774,55 @@ static BOOL PhysRead(ULONG_PTR pa, PVOID buf, ULONG sz)
     if (g_VulnType == VULN_RTKIO) {
         RTKIO_MAP_IN in = { alignPA, mapSz };
         RTKIO_MAP_OUT out = {0};
-        if (!DeviceIoControl(g_hDev, IOCTL_RTKIO_MAP, &in,sizeof(in), &out,sizeof(out), &ret, NULL)) return FALSE;
-        if (!out.MappedVA) return FALSE;
+        BOOL ioc = DeviceIoControl(g_hDev, IOCTL_RTKIO_MAP, &in,sizeof(in), &out,sizeof(out), &ret, NULL);
+        if (g_PhysDbg) {
+            LogInfo(L"RTKIO MAP: ioctl=%s err=%lu ret=%lu VA=%llX",
+                ioc?L"OK":L"FAIL", GetLastError(), ret, (ULONG64)out.MappedVA);
+        }
+        if (!ioc) return FALSE;
+        if (!out.MappedVA) { if(g_PhysDbg) LogFail(L"RTKIO MAP returned VA=0"); return FALSE; }
         __try { RtlCopyMemory(buf, (PVOID)(out.MappedVA+off), sz); }
-        __except(EXCEPTION_EXECUTE_HANDLER) { RTKIO_UNMAP_IN u={alignPA,out.MappedVA,mapSz};
+        __except(EXCEPTION_EXECUTE_HANDLER) {
+            if(g_PhysDbg) LogFail(L"RTKIO read AV at VA=%llX", (ULONG64)(out.MappedVA+off));
+            RTKIO_UNMAP_IN u={alignPA,out.MappedVA,mapSz};
             DeviceIoControl(g_hDev,IOCTL_RTKIO_UNMAP,&u,sizeof(u),NULL,0,&ret,NULL); return FALSE; }
         RTKIO_UNMAP_IN u={alignPA,out.MappedVA,mapSz};
         DeviceIoControl(g_hDev,IOCTL_RTKIO_UNMAP,&u,sizeof(u),NULL,0,&ret,NULL);
+        if(g_PhysDbg) { LogOk(L"RTKIO read OK from PA=%llX", (ULONG64)pa); g_PhysDbg=FALSE; }
         return TRUE;
     }
     else if (g_VulnType == VULN_NAL) {
         NAL_MAP_IN in = { alignPA, mapSz, 0 };
         NAL_MAP_OUT out = {0};
-        if (!DeviceIoControl(g_hDev, IOCTL_NAL_MAP, &in,sizeof(in), &out,sizeof(out), &ret, NULL)) return FALSE;
+        BOOL ioc = DeviceIoControl(g_hDev, IOCTL_NAL_MAP, &in,sizeof(in), &out,sizeof(out), &ret, NULL);
+        if (g_PhysDbg) {
+            LogInfo(L"NAL MAP: ioctl=%s err=%lu User=%llX Kern=%llX",
+                ioc?L"OK":L"FAIL", GetLastError(), (ULONG64)out.User, (ULONG64)out.Kern);
+        }
+        if (!ioc) return FALSE;
+        if (!out.User) { if(g_PhysDbg) LogFail(L"NAL MAP returned User=0"); return FALSE; }
         __try { RtlCopyMemory(buf, (PVOID)(out.User+off), sz); }
         __except(EXCEPTION_EXECUTE_HANDLER) { NAL_UNMAP_IN u={alignPA,out.Kern,out.User,mapSz};
             DeviceIoControl(g_hDev,IOCTL_NAL_UNMAP,&u,sizeof(u),NULL,0,&ret,NULL); return FALSE; }
         NAL_UNMAP_IN u={alignPA,out.Kern,out.User,mapSz};
         DeviceIoControl(g_hDev,IOCTL_NAL_UNMAP,&u,sizeof(u),NULL,0,&ret,NULL);
+        if(g_PhysDbg) { LogOk(L"NAL read OK from PA=%llX", (ULONG64)pa); g_PhysDbg=FALSE; }
         return TRUE;
     }
     else if (g_VulnType == VULN_AMI) {
         AMI_MAP_IN in = { alignPA, mapSz };
         AMI_MAP_OUT out = {0};
-        if (!DeviceIoControl(g_hDev, IOCTL_AMI_MAP, &in,sizeof(in), &out,sizeof(out), &ret, NULL)) return FALSE;
-        if (!out.MappedVA) return FALSE;
+        BOOL ioc = DeviceIoControl(g_hDev, IOCTL_AMI_MAP, &in,sizeof(in), &out,sizeof(out), &ret, NULL);
+        if (g_PhysDbg) {
+            LogInfo(L"AMI MAP: ioctl=%s err=%lu VA=%llX",
+                ioc?L"OK":L"FAIL", GetLastError(), (ULONG64)out.MappedVA);
+        }
+        if (!ioc) return FALSE;
+        if (!out.MappedVA) { if(g_PhysDbg) LogFail(L"AMI MAP returned VA=0"); return FALSE; }
         __try { RtlCopyMemory(buf, (PVOID)(out.MappedVA+off), sz); }
         __except(EXCEPTION_EXECUTE_HANDLER) { DeviceIoControl(g_hDev,IOCTL_AMI_UNMAP,&out,sizeof(out),NULL,0,&ret,NULL); return FALSE; }
         DeviceIoControl(g_hDev,IOCTL_AMI_UNMAP,&out,sizeof(out),NULL,0,&ret,NULL);
+        if(g_PhysDbg) { LogOk(L"AMI read OK from PA=%llX", (ULONG64)pa); g_PhysDbg=FALSE; }
         return TRUE;
     }
     return FALSE;
@@ -1657,6 +1680,7 @@ static DWORD WINAPI ThreadTpmSpoof(LPVOID lpParam)
                     continue;
                 }
                 LogOk(L"[6/6] %s loaded, testing PhysRead...", byovd[bi].name);
+                g_PhysDbg = TRUE;
                 UCHAR testBuf[8] = {0};
                 if (PhysRead(0x1000, testBuf, 8) && (testBuf[0]|testBuf[1]|testBuf[2]|testBuf[3])) {
                     LogOk(L"[6/6] %s PhysRead OK (%02X %02X %02X %02X)",
@@ -1777,6 +1801,7 @@ static DWORD WINAPI ThreadPermanentSpoof(LPVOID lpParam)
                     continue;
                 }
                 LogOk(L"[3/9] %s loaded, testing PhysRead...", bd[bi].name);
+                g_PhysDbg = TRUE;
                 UCHAR tb[8]={0};
                 if (PhysRead(0x1000, tb, 8) && (tb[0]|tb[1]|tb[2]|tb[3])) {
                     LogOk(L"[3/9] %s PhysRead OK (%02X %02X %02X %02X)",
