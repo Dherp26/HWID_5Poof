@@ -1,5 +1,5 @@
 /*
- * HWID Spoofer Kernel Driver v8 — Full Coverage Edition
+ * HWID Spoofer Kernel Driver v9 — Vanguard Collector Match
  *
  * 13-phase boot-start driver that hooks disk.sys, tbs.sys, tpm.sys,
  * ndis.sys, and NtQuerySystemInformation to intercept all hardware
@@ -31,6 +31,12 @@
  *   - Windows telemetry SQM MachineId (registry)
  *   - DigitalProductId binary blob (registry)
  *   - Windows Update SusClientId (registry)
+ *   - MountedDevices disk signature + partition GUID (registry)
+ *   - disk\Enum PnP instance paths (registry)
+ *   - NetworkCards ServiceName / adapter GUID (registry)
+ *   - NIC PermanentAddress (hardware MAC, registry)
+ *   - NIC NetCfgInstanceId (adapter GUID, registry)
+ *   - BIOS description: BIOSVendor, SystemBiosVersion, BaseBoardProduct
  *
  * Cleanup Coverage:
  *   - Registry hardware fingerprint traces
@@ -244,6 +250,11 @@ typedef struct _SPOOF_CONFIG {
     WCHAR ProductId[24];
     ULONG InstallDate;
     ULONG64 VolumeSerial;
+    ULONG   DiskSignature;
+    WCHAR   AdapterGuid[40];
+    WCHAR   BiosVersion[32];
+    WCHAR   ProductName[48];
+    WCHAR   BoardProduct[48];
     WCHAR GpuDesc[64];
     BOOLEAN Valid;
 } SPOOF_CONFIG, *PSPOOF_CONFIG;
@@ -596,6 +607,38 @@ static void GenerateConfig(PSPOOF_CONFIG cfg)
 
     cfg->InstallDate = 1700000000 + (RngNext() % 30000000);
     cfg->VolumeSerial = ((ULONG64)(RngNext()) << 32) | RngNext();
+    cfg->DiskSignature = RngNext();
+
+    /* Adapter GUID for NIC */
+    {
+        WCHAR ah[33]; RandHexString(ah, 32);
+        RtlStringCbPrintfW(cfg->AdapterGuid, sizeof(cfg->AdapterGuid),
+            L"{%c%c%c%c%c%c%c%c-%c%c%c%c-4%c%c%c-%c%c%c%c-%c%c%c%c%c%c%c%c%c%c%c%c}",
+            ah[0],ah[1],ah[2],ah[3],ah[4],ah[5],ah[6],ah[7],
+            ah[8],ah[9],ah[10],ah[11],ah[12],ah[13],ah[14],
+            ah[15],ah[16],ah[17],ah[18],ah[19],ah[20],ah[21],
+            ah[22],ah[23],ah[24],ah[25],ah[26],ah[27],ah[28],
+            ah[29],ah[30],ah[31]);
+    }
+
+    /* BIOS / Board identity — Lenovo-specific realistic values */
+    {
+        static const WCHAR *products[] = {
+            L"82RC", L"82JU", L"82JH", L"82JK", L"82RA",
+            L"82RE", L"82SL", L"82T4", L"82WM", L"83DG",
+        };
+        static const WCHAR *boards[] = {
+            L"LNVNB161216", L"LNVNB161316", L"LNVNB161416",
+            L"LNVNB161516", L"LNVNB161616",
+        };
+        RtlStringCbPrintfW(cfg->ProductName, sizeof(cfg->ProductName),
+            L"Legion 5 %s", products[RngNext() % 10]);
+        RtlStringCbCopyW(cfg->BoardProduct, sizeof(cfg->BoardProduct),
+            boards[RngNext() % 5]);
+        RtlStringCbPrintfW(cfg->BiosVersion, sizeof(cfg->BiosVersion),
+            L"GKCN%uWW(%u.%02u)", 30 + (RngNext() % 40),
+            RngNext() % 2 + 1, RngNext() % 60);
+    }
 
     /* GPU: pick from real NVIDIA models (RTX era, matching modern laptops) */
     {
@@ -829,12 +872,24 @@ static void ApplySmbios(void)
     /* Manufacturer — always LENOVO (hardcoded, never from SMBIOS buffer) */
     RegWriteStr(&biosPath, L"SystemManufacturer", L"LENOVO");
     RegWriteStr(&biosPath, L"BaseBoardManufacturer", L"LENOVO");
+    RegWriteStr(&biosPath, L"BIOSVendor", L"LENOVO");
+
+    /* Product / Board names — Vanguard reads these */
+    RegWriteStr(&biosPath, L"SystemProductName", g_Config.ProductName);
+    RegWriteStr(&biosPath, L"BaseBoardProduct", g_Config.BoardProduct);
+    RegWriteStr(&biosPath, L"SystemBiosVersion", g_Config.BiosVersion);
+    RegWriteStr(&biosPath, L"BIOSVersion", g_Config.BiosVersion);
+    RegWriteStr(&biosPath, L"SystemVersion", L"Legion 5 15ACH6H");
+    RegWriteStr(&biosPath, L"BaseBoardVersion", L"SDK0T76463 WIN");
 
     /* Serial — extract from SPOOFED buffer (randomized) */
     ExtractSmbiosStr(g_SpoofSmbios, g_SpoofSmbiosSize, 1, 0x07, buf, 256);
-    if (buf[0]) RegWriteStr(&biosPath, L"SystemSerialNumber", buf);
+    if (buf[0]) {
+        RegWriteStr(&biosPath, L"SystemSerialNumber", buf);
+        RegWriteStr(&biosPath, L"BaseBoardSerialNumber", buf);
+    }
 
-    DbgPrint("[HWID] SMBIOS + BIOS registry patched\n");
+    DbgPrint("[HWID] SMBIOS + BIOS registry patched (full coverage)\n");
 }
 
 /* ================================================================
@@ -3048,6 +3103,206 @@ static void CleanupWmiCache(void)
     DbgPrint("[HWID] WMI cache invalidated\n");
 }
 
+/* ================================================================
+ *  MountedDevices Spoof — disk signature + partition GUIDs
+ *
+ *  HKLM\SYSTEM\MountedDevices contains binary values like
+ *  \DosDevices\C: with disk signature (MBR) or partition GUID (GPT).
+ *  Vanguard reads these to fingerprint the boot disk.
+ * ================================================================ */
+
+static void ApplyMountedDevicesSpoof(void)
+{
+    UNICODE_STRING mdPath = RTL_CONSTANT_STRING(
+        L"\\Registry\\Machine\\SYSTEM\\MountedDevices");
+    HANDLE hMd;
+    if (!NT_SUCCESS(RegOpenKey(&mdPath, KEY_READ | KEY_WRITE, &hMd))) {
+        DbgPrint("[HWID] MountedDevices not found — skipped\n");
+        return;
+    }
+
+    ULONG idx = 0, valCount = 0;
+    UCHAR valBuf[512];
+    ULONG valLen;
+    PKEY_VALUE_FULL_INFORMATION kvfi;
+
+    while (NT_SUCCESS(ZwEnumerateValueKey(hMd, idx++,
+        KeyValueFullInformation, valBuf, sizeof(valBuf), &valLen))) {
+        kvfi = (PKEY_VALUE_FULL_INFORMATION)valBuf;
+        if (kvfi->Type != REG_BINARY || kvfi->DataLength < 12) continue;
+
+        PUCHAR data = (PUCHAR)kvfi + kvfi->DataOffset;
+        ULONG dataLen = kvfi->DataLength;
+
+        /* MBR disks: bytes 0-3 are disk signature (little-endian ULONG) */
+        if (dataLen == 12) {
+            *(PULONG)(data + 0) = g_Config.DiskSignature;
+        }
+        /* GPT disks: bytes 0-7 are "DMIO:ID:", then 16-byte partition GUID */
+        else if (dataLen >= 24) {
+            ULONG gi;
+            for (gi = 8; gi < 24 && gi < dataLen; gi++)
+                data[gi] = (UCHAR)(RngNext() & 0xFF);
+        }
+
+        UNICODE_STRING valName;
+        valName.Length = (USHORT)kvfi->NameLength;
+        valName.MaximumLength = (USHORT)kvfi->NameLength;
+        valName.Buffer = kvfi->Name;
+        ZwSetValueKey(hMd, &valName, 0, REG_BINARY, data, dataLen);
+        valCount++;
+    }
+
+    ZwClose(hMd);
+    DbgPrint("[HWID] MountedDevices: %u entries patched\n", valCount);
+}
+
+/* ================================================================
+ *  disk\Enum Spoof — HKLM\SYSTEM\CCS\Services\disk\Enum
+ *
+ *  Contains PnP instance paths like "SCSI\Disk&Ven_NVMe...".
+ *  Vanguard reads these for disk identity correlation.
+ * ================================================================ */
+
+static void ApplyDiskEnumSpoof(void)
+{
+    UNICODE_STRING enumPath = RTL_CONSTANT_STRING(
+        L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet"
+        L"\\Services\\disk\\Enum");
+    HANDLE hKey;
+    if (!NT_SUCCESS(RegOpenKey(&enumPath, KEY_READ | KEY_WRITE, &hKey))) return;
+
+    ULONG idx = 0;
+    UCHAR vbuf[1024];
+    ULONG vlen;
+    PKEY_VALUE_FULL_INFORMATION kvfi;
+
+    while (NT_SUCCESS(ZwEnumerateValueKey(hKey, idx++,
+        KeyValueFullInformation, vbuf, sizeof(vbuf), &vlen))) {
+        kvfi = (PKEY_VALUE_FULL_INFORMATION)vbuf;
+        if (kvfi->Type != REG_SZ) continue;
+
+        PWCHAR strData = (PWCHAR)((PUCHAR)kvfi + kvfi->DataOffset);
+        ULONG strLen = kvfi->DataLength / sizeof(WCHAR);
+        if (strLen < 10) continue;
+
+        /* Replace serial-like suffix after last '&' or '_' with random */
+        ULONG si;
+        for (si = strLen - 1; si > 0; si--) {
+            if (strData[si] == L'_' || strData[si] == L'&') {
+                si++;
+                break;
+            }
+        }
+        if (si > 0 && si < strLen - 2) {
+            ULONG ri;
+            for (ri = si; ri < strLen - 1 && strData[ri] != L'\0'; ri++)
+                strData[ri] = (WCHAR)RandAlphaNum();
+        }
+
+        UNICODE_STRING valName;
+        valName.Length = (USHORT)kvfi->NameLength;
+        valName.MaximumLength = (USHORT)kvfi->NameLength;
+        valName.Buffer = kvfi->Name;
+        ZwSetValueKey(hKey, &valName, 0, REG_SZ, strData, kvfi->DataLength);
+    }
+
+    ZwClose(hKey);
+    DbgPrint("[HWID] disk\\Enum entries patched\n");
+}
+
+/* ================================================================
+ *  NetworkCards + Adapter GUID Spoof
+ *
+ *  HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\NetworkCards
+ *  contains sub-keys with ServiceName (adapter GUID) and Description.
+ *  Vanguard reads ServiceName as a hardware fingerprint.
+ * ================================================================ */
+
+static void ApplyNetworkCardsSpoof(void)
+{
+    UNICODE_STRING ncPath = RTL_CONSTANT_STRING(
+        L"\\Registry\\Machine\\SOFTWARE\\Microsoft"
+        L"\\Windows NT\\CurrentVersion\\NetworkCards");
+    HANDLE hBase;
+    if (!NT_SUCCESS(RegOpenKey(&ncPath, KEY_READ, &hBase))) {
+        DbgPrint("[HWID] NetworkCards not found — skipped\n");
+        return;
+    }
+
+    ULONG ncIdx = 0, ncCount = 0;
+    UCHAR kbuf[512];
+    ULONG klen;
+
+    while (NT_SUCCESS(ZwEnumerateKey(hBase, ncIdx++, KeyBasicInformation,
+        kbuf, sizeof(kbuf), &klen))) {
+        PKEY_BASIC_INFORMATION kbi = (PKEY_BASIC_INFORMATION)kbuf;
+        WCHAR subName[64];
+        ULONG nLen = kbi->NameLength / sizeof(WCHAR);
+        if (nLen >= 64) continue;
+        RtlCopyMemory(subName, kbi->Name, kbi->NameLength);
+        subName[nLen] = L'\0';
+
+        UNICODE_STRING subStr;
+        RtlInitUnicodeString(&subStr, subName);
+        OBJECT_ATTRIBUTES oa;
+        InitializeObjectAttributes(&oa, &subStr,
+            OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, hBase, NULL);
+        HANDLE hSub;
+        if (NT_SUCCESS(ZwOpenKey(&hSub, KEY_WRITE, &oa))) {
+            UNICODE_STRING svcName = RTL_CONSTANT_STRING(L"ServiceName");
+            ZwSetValueKey(hSub, &svcName, 0, REG_SZ,
+                g_Config.AdapterGuid,
+                (ULONG)(wcslen(g_Config.AdapterGuid) + 1) * sizeof(WCHAR));
+            ZwClose(hSub);
+            ncCount++;
+        }
+    }
+    ZwClose(hBase);
+
+    /* Also patch NIC class key: PermanentAddress + NetCfgInstanceId */
+    UNICODE_STRING nicClassPath = RTL_CONSTANT_STRING(
+        L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet"
+        L"\\Control\\Class\\{4d36e972-e325-11ce-bfc1-08002be10318}");
+    HANDLE hNicClass;
+    if (NT_SUCCESS(RegOpenKey(&nicClassPath, KEY_READ, &hNicClass))) {
+        ULONG ni = 0;
+        while (NT_SUCCESS(ZwEnumerateKey(hNicClass, ni++, KeyBasicInformation,
+            kbuf, sizeof(kbuf), &klen))) {
+            PKEY_BASIC_INFORMATION nkbi = (PKEY_BASIC_INFORMATION)kbuf;
+            WCHAR nsub[64];
+            ULONG nsLen = nkbi->NameLength / sizeof(WCHAR);
+            if (nsLen >= 64) continue;
+            RtlCopyMemory(nsub, nkbi->Name, nkbi->NameLength);
+            nsub[nsLen] = L'\0';
+
+            UNICODE_STRING nsStr;
+            RtlInitUnicodeString(&nsStr, nsub);
+            OBJECT_ATTRIBUTES noa;
+            InitializeObjectAttributes(&noa, &nsStr,
+                OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, hNicClass, NULL);
+            HANDLE hNSub;
+            if (NT_SUCCESS(ZwOpenKey(&hNSub, KEY_WRITE, &noa))) {
+                /* NetCfgInstanceId — adapter GUID */
+                UNICODE_STRING ncfg = RTL_CONSTANT_STRING(L"NetCfgInstanceId");
+                ZwSetValueKey(hNSub, &ncfg, 0, REG_SZ,
+                    g_Config.AdapterGuid,
+                    (ULONG)(wcslen(g_Config.AdapterGuid) + 1) * sizeof(WCHAR));
+
+                /* PermanentAddress — hardware MAC (Vanguard reads this) */
+                UNICODE_STRING perm = RTL_CONSTANT_STRING(L"PermanentAddress");
+                ZwSetValueKey(hNSub, &perm, 0, REG_SZ,
+                    g_Config.MacAddress,
+                    (ULONG)(wcslen(g_Config.MacAddress) + 1) * sizeof(WCHAR));
+                ZwClose(hNSub);
+            }
+        }
+        ZwClose(hNicClass);
+    }
+
+    DbgPrint("[HWID] NetworkCards (%u) + adapter GUID + PermanentAddress patched\n", ncCount);
+}
+
 static void ApplyForensicCleanup(void)
 {
     CleanupRegistryTraces();
@@ -3081,7 +3336,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
 {
     if (DriverObject)
         DriverObject->DriverUnload = DriverUnload;
-    DbgPrint("[HWID] DriverEntry v8 — Full Coverage Edition\n");
+    DbgPrint("[HWID] DriverEntry v9 — Vanguard Collector Match\n");
 
     RngInit();
 
@@ -3105,6 +3360,9 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     ApplyDiskRegistry();
     ApplyVolumeSerial();
     ApplySecureBootRegistry();
+    ApplyMountedDevicesSpoof();
+    ApplyDiskEnumSpoof();
+    ApplyNetworkCardsSpoof();
 
     /* Phase 2: Monitor EDID serial spoof */
     ApplyEdidSpoof();
