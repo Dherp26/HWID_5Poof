@@ -210,6 +210,19 @@ typedef NTSTATUS (NTAPI *pNtQuerySystemInformation)(ULONG, PVOID, ULONG, PULONG)
  *  Logging
  * ================================================================ */
 
+static void WriteLogFile(const WCHAR *time, const WCHAR *text, const WCHAR *level)
+{
+    static WCHAR logPath[MAX_PATH] = {0};
+    if (!logPath[0]) {
+        GetModuleFileNameW(NULL, logPath, MAX_PATH);
+        WCHAR *slash = wcsrchr(logPath, L'\\');
+        if (slash) wcscpy_s(slash + 1, MAX_PATH - (slash + 1 - logPath), L"spoofer.log");
+        else wcscpy_s(logPath, MAX_PATH, L"spoofer.log");
+    }
+    FILE *f = _wfopen(logPath, L"a, ccs=UTF-8");
+    if (f) { fwprintf(f, L"[%s] %s: %s\n", time, level, text); fclose(f); }
+}
+
 static void AddLog(COLORREF col, const WCHAR *fmt, ...)
 {
     if (g_LogCount >= MAX_LOG_LINES) {
@@ -223,6 +236,8 @@ static void AddLog(COLORREF col, const WCHAR *fmt, ...)
     vswprintf_s(e->text, 256, fmt, a);
     va_end(a);
     e->color = col;
+    WriteLogFile(e->time, e->text,
+        col == COL_GREEN ? L"OK" : col == COL_RED ? L"FAIL" : L"INFO");
     if (g_hWnd) InvalidateRect(g_hWnd, NULL, FALSE);
 }
 
@@ -1525,13 +1540,18 @@ static DWORD WINAPI ThreadTpmSpoof(LPVOID lpParam)
     (void)lpParam;
     __try {
     LogInfo(L"TPM Spoof starting...");
+    LogInfo(L"[1/6] SeedInit...");
     SeedInit();
+    LogInfo(L"[2/6] LoadSpoofConfig...");
     if (!LoadSpoofConfig()) { GenerateSpoofConfig(); SaveSpoofConfig(); }
 
-    /* Registry spoof (driverless part) */
+    LogInfo(L"[3/6] SpoofSmbiosRegistry...");
     SpoofSmbiosRegistry();
+    LogInfo(L"[4/6] SpoofBiosRegistry...");
     SpoofBiosRegistry();
+    LogInfo(L"[5/6] SpoofSecureBootRegistry...");
     SpoofSecureBootRegistry();
+    LogInfo(L"[6/6] Installing TPM driver...");
 
     /* Try installing TPM boot driver if embedded */
     HRSRC hTest = FindResourceW(g_hInst, MAKEINTRESOURCE(IDR_TPM_SYS), RT_RCDATA);
