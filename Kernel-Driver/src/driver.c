@@ -515,27 +515,29 @@ static void GenerateConfig(PSPOOF_CONFIG cfg)
     ULONG i;
     RtlZeroMemory(cfg, sizeof(*cfg));
 
-    /* Disk serial: NVMe-style "XXXX_XXXX_XXXX_XXXX_XXXX" or
-       Samsung/WD style "S4EVNX0R800123" pattern */
+    /* Disk serial: real manufacturer prefix patterns */
     {
         ULONG diskStyle = RngNext() % 3;
         if (diskStyle == 0) {
-            /* Samsung NVMe: S + 5 alphanum + 6 digits */
+            /* Samsung NVMe: real prefixes S4EV/S5GN/S6B2/S7GN + 8 alphanum */
+            static const CHAR *samPfx[] = { "S4EV", "S5GN", "S6B2", "S7GN", "S4HB" };
             RtlStringCbPrintfA(cfg->DiskSerial, sizeof(cfg->DiskSerial),
-                "S%c%c%c%c%c%06u",
+                "%s%c%c%c%c%04u",
+                samPfx[RngNext() % 5],
                 RandAlphaNum(), RandAlphaNum(), RandAlphaNum(),
-                RandAlphaNum(), RandAlphaNum(), RngNext() % 1000000);
+                RandAlphaNum(), RngNext() % 10000);
         } else if (diskStyle == 1) {
-            /* WD NVMe: "2138_B7ED_8140_591B." hex blocks */
+            /* WD NVMe SN770/850: "XXXX_XXXX_XXXX_XXXX." hex blocks */
             RtlStringCbPrintfA(cfg->DiskSerial, sizeof(cfg->DiskSerial),
                 "%04X_%04X_%04X_%04X.",
                 RngNext() & 0xFFFF, RngNext() & 0xFFFF,
                 RngNext() & 0xFFFF, RngNext() & 0xFFFF);
         } else {
-            /* Generic SATA: "WD-WMC1T0123456" */
+            /* SK hynix NVMe: "HFS512GDE9X084N" style */
             RtlStringCbPrintfA(cfg->DiskSerial, sizeof(cfg->DiskSerial),
-                "WD-WMC%c%c%07u",
-                RandAlphaNum(), RandAlphaNum(), RngNext() % 10000000);
+                "HFS%03uGDE%c%c%02u%c",
+                256 << (RngNext() % 3), RandAlphaNum(),
+                RandAlphaNum(), RngNext() % 100, RandAlphaNum());
         }
     }
 
@@ -586,73 +588,90 @@ static void GenerateConfig(PSPOOF_CONFIG cfg)
             mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
     }
 
-    WCHAR hex[33];
-    RandHexString(hex, 32);
-    RtlStringCbPrintfW(cfg->MachineGuid, sizeof(cfg->MachineGuid),
-        L"%c%c%c%c%c%c%c%c-%c%c%c%c-4%c%c%c-%c%c%c%c-%c%c%c%c%c%c%c%c%c%c%c%c",
-        hex[0],hex[1],hex[2],hex[3],hex[4],hex[5],hex[6],hex[7],
-        hex[8],hex[9],hex[10],hex[11],hex[12],hex[13],hex[14],
-        hex[15],hex[16],hex[17],hex[18],hex[19],hex[20],hex[21],
-        hex[22],hex[23],hex[24],hex[25],hex[26],hex[27],hex[28],
-        hex[29],hex[30],hex[31]);
+    /* UUID v4: version=4 at pos 13, variant=8/9/a/b at pos 17 */
+    {
+        static const WCHAR var[] = { L'8', L'9', L'A', L'B' };
+        WCHAR hex[33];
+        RandHexString(hex, 32);
+        RtlStringCbPrintfW(cfg->MachineGuid, sizeof(cfg->MachineGuid),
+            L"%c%c%c%c%c%c%c%c-%c%c%c%c-4%c%c%c-%c%c%c%c-%c%c%c%c%c%c%c%c%c%c%c%c",
+            hex[0],hex[1],hex[2],hex[3],hex[4],hex[5],hex[6],hex[7],
+            hex[8],hex[9],hex[10],hex[11],hex[12],hex[13],hex[14],
+            var[RngNext()%4],hex[16],hex[17],hex[18],hex[19],hex[20],hex[21],
+            hex[22],hex[23],hex[24],hex[25],hex[26],hex[27],hex[28],
+            hex[29],hex[30],hex[31]);
 
-    RandHexString(hex, 32);
-    RtlStringCbPrintfW(cfg->HwProfileGuid, sizeof(cfg->HwProfileGuid),
-        L"{%c%c%c%c%c%c%c%c-%c%c%c%c-4%c%c%c-%c%c%c%c-%c%c%c%c%c%c%c%c%c%c%c%c}",
-        hex[0],hex[1],hex[2],hex[3],hex[4],hex[5],hex[6],hex[7],
-        hex[8],hex[9],hex[10],hex[11],hex[12],hex[13],hex[14],
-        hex[15],hex[16],hex[17],hex[18],hex[19],hex[20],hex[21],
-        hex[22],hex[23],hex[24],hex[25],hex[26],hex[27],hex[28],
-        hex[29],hex[30],hex[31]);
+        RandHexString(hex, 32);
+        RtlStringCbPrintfW(cfg->HwProfileGuid, sizeof(cfg->HwProfileGuid),
+            L"{%c%c%c%c%c%c%c%c-%c%c%c%c-4%c%c%c-%c%c%c%c-%c%c%c%c%c%c%c%c%c%c%c%c}",
+            hex[0],hex[1],hex[2],hex[3],hex[4],hex[5],hex[6],hex[7],
+            hex[8],hex[9],hex[10],hex[11],hex[12],hex[13],hex[14],
+            var[RngNext()%4],hex[16],hex[17],hex[18],hex[19],hex[20],hex[21],
+            hex[22],hex[23],hex[24],hex[25],hex[26],hex[27],hex[28],
+            hex[29],hex[30],hex[31]);
+    }
 
-    WCHAR cn[9];
-    for (i = 0; i < 8; i++) cn[i] = (WCHAR)RandAlphaNum();
-    cn[8] = L'\0';
-    RtlStringCbPrintfW(cfg->ComputerName, sizeof(cfg->ComputerName),
-        L"DESKTOP-%s", cn);
+    /* Real Windows: DESKTOP- + 7 uppercase alphanum */
+    {
+        WCHAR cn[8];
+        for (i = 0; i < 7; i++) cn[i] = (WCHAR)RandAlphaNum();
+        cn[7] = L'\0';
+        RtlStringCbPrintfW(cfg->ComputerName, sizeof(cfg->ComputerName),
+            L"DESKTOP-%s", cn);
+    }
 
-    RtlStringCbPrintfW(cfg->ProductId, sizeof(cfg->ProductId),
-        L"%05u-%05u-%05u-%05u",
-        RngNext() % 100000, RngNext() % 100000,
-        RngNext() % 100000, RngNext() % 100000);
+    /* Real Windows 10/11 ProductId: XXXXX-XXXXX-XXXXX-AAOEM
+       First group is channel ID (00330-00332 retail, 00325-00328 OEM) */
+    {
+        static const WCHAR *chan[] = { L"00330", L"00331", L"00325", L"00326" };
+        RtlStringCbPrintfW(cfg->ProductId, sizeof(cfg->ProductId),
+            L"%s-%05u-%05u-A%c%03u",
+            chan[RngNext() % 4], RngNext() % 100000,
+            RngNext() % 100000, RandAlphaNum(), RngNext() % 1000);
+    }
 
-    cfg->InstallDate = 1700000000 + (RngNext() % 30000000);
+    /* InstallDate: cover Nov 2023 through Nov 2026 */
+    cfg->InstallDate = 1700000000 + (RngNext() % 95000000);
     cfg->VolumeSerial = ((ULONG64)(RngNext()) << 32) | RngNext();
     cfg->DiskSignature = RngNext();
 
-    /* Adapter GUID for NIC */
+    /* Adapter GUID for NIC — UUID v4 with correct variant */
     {
+        static const WCHAR var2[] = { L'8', L'9', L'A', L'B' };
         WCHAR ah[33]; RandHexString(ah, 32);
         RtlStringCbPrintfW(cfg->AdapterGuid, sizeof(cfg->AdapterGuid),
             L"{%c%c%c%c%c%c%c%c-%c%c%c%c-4%c%c%c-%c%c%c%c-%c%c%c%c%c%c%c%c%c%c%c%c}",
             ah[0],ah[1],ah[2],ah[3],ah[4],ah[5],ah[6],ah[7],
             ah[8],ah[9],ah[10],ah[11],ah[12],ah[13],ah[14],
-            ah[15],ah[16],ah[17],ah[18],ah[19],ah[20],ah[21],
+            var2[RngNext()%4],ah[16],ah[17],ah[18],ah[19],ah[20],ah[21],
             ah[22],ah[23],ah[24],ah[25],ah[26],ah[27],ah[28],
             ah[29],ah[30],ah[31]);
     }
 
-    /* BIOS / Board identity — Lenovo-specific realistic values */
+    /* Consistent Lenovo Legion identity: CPU + Board + BIOS tied together.
+       AMD models get AMD CPU + GKCN BIOS, Intel models get Intel CPU + H1CN/HHCN BIOS */
     {
-        static const WCHAR *products[] = {
-            L"82RC", L"82JU", L"82JH", L"82JK", L"82RA",
-            L"82RE", L"82SL", L"82T4", L"82WM", L"83DG",
+        static const struct {
+            const WCHAR *product;     /* SMBIOS SystemProductName */
+            const WCHAR *fullName;    /* "Legion X YYYY" */
+            const WCHAR *board;       /* BaseBoardProduct */
+            const WCHAR *biosPfx;     /* BIOS prefix before version number */
+            ULONG isAmd;              /* 0=Intel, 1=AMD */
+        } lenovoModels[] = {
+            /* AMD Ryzen models */
+            { L"82JU", L"Legion 5 15ACH6H",    L"LNVNB161216", L"GKCN", 1 },
+            { L"82JH", L"Legion 5 15ACH6",     L"LNVNB161216", L"GKCN", 1 },
+            { L"82JK", L"Legion 5 Pro 16ACH6", L"LNVNB161316", L"GKCN", 1 },
+            { L"82WM", L"Legion 5 16ARH8",     L"LNVNB161516", L"KFCN", 1 },
+            { L"83DG", L"Legion 5 16AHP9",     L"LNVNB161616", L"M4CN", 1 },
+            /* Intel models */
+            { L"82RC", L"Legion 5 Pro 16IAH7", L"LNVNB161416", L"H1CN", 0 },
+            { L"82RA", L"Legion 5 16IAH7",     L"LNVNB161416", L"H1CN", 0 },
+            { L"82RE", L"Legion 5i Pro 16IAH7",L"LNVNB161416", L"H1CN", 0 },
+            { L"82SL", L"Legion 5i 15IAH7",    L"LNVNB161416", L"HHCN", 0 },
+            { L"82T4", L"Legion 5i Pro 16IAH7",L"LNVNB161416", L"HHCN", 0 },
         };
-        static const WCHAR *boards[] = {
-            L"LNVNB161216", L"LNVNB161316", L"LNVNB161416",
-            L"LNVNB161516", L"LNVNB161616",
-        };
-        RtlStringCbPrintfW(cfg->ProductName, sizeof(cfg->ProductName),
-            L"Legion 5 %s", products[RngNext() % 10]);
-        RtlStringCbCopyW(cfg->BoardProduct, sizeof(cfg->BoardProduct),
-            boards[RngNext() % 5]);
-        RtlStringCbPrintfW(cfg->BiosVersion, sizeof(cfg->BiosVersion),
-            L"GKCN%uWW(%u.%02u)", 30 + (RngNext() % 40),
-            RngNext() % 2 + 1, RngNext() % 60);
-    }
 
-    /* CPU: pick realistic Intel mobile processor identity */
-    {
         static const struct {
             const WCHAR *name;
             const WCHAR *ident;
@@ -660,7 +679,7 @@ static void GenerateConfig(PSPOOF_CONFIG cfg)
             ULONG family;
             ULONG model;
             ULONG stepping;
-        } cpuModels[] = {
+        } intelCpus[] = {
             { L"11th Gen Intel(R) Core(TM) i7-11800H @ 2.30GHz",
               L"Intel64 Family 6 Model 141 Stepping 1", 2304, 6, 141, 1 },
             { L"12th Gen Intel(R) Core(TM) i7-12700H",
@@ -669,6 +688,7 @@ static void GenerateConfig(PSPOOF_CONFIG cfg)
               L"Intel64 Family 6 Model 186 Stepping 2", 2400, 6, 186, 2 },
             { L"13th Gen Intel(R) Core(TM) i9-13900H",
               L"Intel64 Family 6 Model 186 Stepping 2", 2600, 6, 186, 2 },
+        }, amdCpus[] = {
             { L"AMD Ryzen 7 5800H with Radeon Graphics",
               L"AMD64 Family 25 Model 80 Stepping 0", 3200, 25, 80, 0 },
             { L"AMD Ryzen 7 6800H with Radeon Graphics",
@@ -676,22 +696,47 @@ static void GenerateConfig(PSPOOF_CONFIG cfg)
             { L"AMD Ryzen 9 7945HX with Radeon Graphics",
               L"AMD64 Family 25 Model 97 Stepping 2", 2500, 25, 97, 2 },
         };
-        ULONG ci = RngNext() % 7;
-        RtlStringCbCopyW(cfg->CpuName, sizeof(cfg->CpuName), cpuModels[ci].name);
-        RtlStringCbCopyW(cfg->CpuIdentifier, sizeof(cfg->CpuIdentifier), cpuModels[ci].ident);
-        cfg->CpuMHz = cpuModels[ci].mhz + (RngNext() % 200);
+
+        ULONG li = RngNext() % 10;
+        const WCHAR *cpuName, *cpuIdent;
+        ULONG cpuMhz, cpuFam, cpuMod, cpuStep;
+
+        RtlStringCbPrintfW(cfg->ProductName, sizeof(cfg->ProductName),
+            L"%s", lenovoModels[li].fullName);
+        RtlStringCbCopyW(cfg->BoardProduct, sizeof(cfg->BoardProduct),
+            lenovoModels[li].board);
+        RtlStringCbPrintfW(cfg->BiosVersion, sizeof(cfg->BiosVersion),
+            L"%s%uWW(%u.%02u)", lenovoModels[li].biosPfx,
+            30 + (RngNext() % 40), RngNext() % 2 + 1, RngNext() % 60);
+
+        if (lenovoModels[li].isAmd) {
+            ULONG ci = RngNext() % 3;
+            cpuName = amdCpus[ci].name; cpuIdent = amdCpus[ci].ident;
+            cpuMhz = amdCpus[ci].mhz; cpuFam = amdCpus[ci].family;
+            cpuMod = amdCpus[ci].model; cpuStep = amdCpus[ci].stepping;
+        } else {
+            ULONG ci = RngNext() % 4;
+            cpuName = intelCpus[ci].name; cpuIdent = intelCpus[ci].ident;
+            cpuMhz = intelCpus[ci].mhz; cpuFam = intelCpus[ci].family;
+            cpuMod = intelCpus[ci].model; cpuStep = intelCpus[ci].stepping;
+        }
+
+        RtlStringCbCopyW(cfg->CpuName, sizeof(cfg->CpuName), cpuName);
+        RtlStringCbCopyW(cfg->CpuIdentifier, sizeof(cfg->CpuIdentifier), cpuIdent);
+        cfg->CpuMHz = cpuMhz + (RngNext() % 200);
 
         /* Build CPUID-style ProcessorId: EAX(1) in bytes 0-3, EDX(1) in bytes 4-7 */
-        ULONG eax1 = (cpuModels[ci].stepping & 0xF) |
-                      ((cpuModels[ci].model & 0xF) << 4) |
-                      ((cpuModels[ci].family & 0xF) << 8) |
-                      (((cpuModels[ci].model >> 4) & 0xF) << 16) |
-                      (((cpuModels[ci].family > 15 ? cpuModels[ci].family - 15 : 0) & 0xFF) << 20);
-        ULONG edx1 = 0xBFEBFBFF | (RngNext() & 0x00004000);
-        *(PULONG)(cfg->CpuProcessorId + 0) = eax1;
-        *(PULONG)(cfg->CpuProcessorId + 4) = edx1;
-
-        cfg->CpuFeatureSet = edx1;
+        {
+            ULONG eax1 = (cpuStep & 0xF) |
+                          ((cpuMod & 0xF) << 4) |
+                          ((cpuFam & 0xF) << 8) |
+                          (((cpuMod >> 4) & 0xF) << 16) |
+                          (((cpuFam > 15 ? cpuFam - 15 : 0) & 0xFF) << 20);
+            ULONG edx1 = 0xBFEBFBFF | (RngNext() & 0x00004000);
+            *(PULONG)(cfg->CpuProcessorId + 0) = eax1;
+            *(PULONG)(cfg->CpuProcessorId + 4) = edx1;
+            cfg->CpuFeatureSet = edx1;
+        }
     }
 
     /* GPU: pick from real NVIDIA models (RTX era, matching modern laptops) */
@@ -2103,21 +2148,24 @@ static void ApplyMachineIds(void)
         L"\\Control\\Session Manager\\Environment");
     RegWriteStr(&envPath, L"COMPUTERNAME", g_Config.ComputerName);
 
-    /* BuildGUID — unique per Windows installation */
+    /* BuildGUID — unique per Windows installation (UUID v4) */
     UNICODE_STRING buildPath = RTL_CONSTANT_STRING(
         L"\\Registry\\Machine\\SOFTWARE\\Microsoft"
         L"\\Windows NT\\CurrentVersion");
-    WCHAR buildGuid[40];
-    WCHAR bh[33];
-    RandHexString(bh, 32);
-    RtlStringCbPrintfW(buildGuid, sizeof(buildGuid),
-        L"%c%c%c%c%c%c%c%c-%c%c%c%c-4%c%c%c-%c%c%c%c-%c%c%c%c%c%c%c%c%c%c%c%c",
-        bh[0],bh[1],bh[2],bh[3],bh[4],bh[5],bh[6],bh[7],
-        bh[8],bh[9],bh[10],bh[11],bh[12],bh[13],bh[14],
-        bh[15],bh[16],bh[17],bh[18],bh[19],bh[20],bh[21],
-        bh[22],bh[23],bh[24],bh[25],bh[26],bh[27],bh[28],
-        bh[29],bh[30],bh[31]);
-    RegWriteStr(&buildPath, L"BuildGUID", buildGuid);
+    {
+        static const WCHAR bvar[] = { L'8', L'9', L'A', L'B' };
+        WCHAR buildGuid[40];
+        WCHAR bh[33];
+        RandHexString(bh, 32);
+        RtlStringCbPrintfW(buildGuid, sizeof(buildGuid),
+            L"%c%c%c%c%c%c%c%c-%c%c%c%c-4%c%c%c-%c%c%c%c-%c%c%c%c%c%c%c%c%c%c%c%c",
+            bh[0],bh[1],bh[2],bh[3],bh[4],bh[5],bh[6],bh[7],
+            bh[8],bh[9],bh[10],bh[11],bh[12],bh[13],bh[14],
+            bvar[RngNext()%4],bh[16],bh[17],bh[18],bh[19],bh[20],bh[21],
+            bh[22],bh[23],bh[24],bh[25],bh[26],bh[27],bh[28],
+            bh[29],bh[30],bh[31]);
+        RegWriteStr(&buildPath, L"BuildGUID", buildGuid);
+    }
 
     /* DigitalProductId — randomize the binary blob that contains
        the encoded product key. Vanguard fingerprints this blob. */
@@ -2145,10 +2193,11 @@ static void ApplyMachineIds(void)
         }
     }
 
-    /* Windows SQM / Telemetry MachineId */
+    /* Windows SQM / Telemetry MachineId (UUID v4) */
     UNICODE_STRING sqmPath = RTL_CONSTANT_STRING(
         L"\\Registry\\Machine\\SOFTWARE\\Microsoft\\SQMClient");
     {
+        static const WCHAR sv[] = { L'8', L'9', L'A', L'B' };
         WCHAR sqmId[40];
         WCHAR sh[33];
         RandHexString(sh, 32);
@@ -2156,7 +2205,7 @@ static void ApplyMachineIds(void)
             L"{%c%c%c%c%c%c%c%c-%c%c%c%c-4%c%c%c-%c%c%c%c-%c%c%c%c%c%c%c%c%c%c%c%c}",
             sh[0],sh[1],sh[2],sh[3],sh[4],sh[5],sh[6],sh[7],
             sh[8],sh[9],sh[10],sh[11],sh[12],sh[13],sh[14],
-            sh[15],sh[16],sh[17],sh[18],sh[19],sh[20],sh[21],
+            sv[RngNext()%4],sh[16],sh[17],sh[18],sh[19],sh[20],sh[21],
             sh[22],sh[23],sh[24],sh[25],sh[26],sh[27],sh[28],
             sh[29],sh[30],sh[31]);
         RegWriteStr(&sqmPath, L"MachineId", sqmId);
@@ -3093,21 +3142,24 @@ static void CleanupRegistryTraces(void)
     ULONG newTS = (ULONG)(RngNext() & 0x7FFFFFFF);
     RegWriteDword(&wmiPath, L"LastServiceStart", newTS);
 
-    /* Windows Update SusClientId — unique per installation */
+    /* Windows Update SusClientId — UUID v4 */
     UNICODE_STRING wuPath = RTL_CONSTANT_STRING(
         L"\\Registry\\Machine\\SOFTWARE\\Microsoft"
         L"\\Windows\\CurrentVersion\\WindowsUpdate");
-    WCHAR susId[40];
-    WCHAR sh[33];
-    RandHexString(sh, 32);
-    RtlStringCbPrintfW(susId, sizeof(susId),
-        L"%c%c%c%c%c%c%c%c-%c%c%c%c-4%c%c%c-%c%c%c%c-%c%c%c%c%c%c%c%c%c%c%c%c",
-        sh[0],sh[1],sh[2],sh[3],sh[4],sh[5],sh[6],sh[7],
-        sh[8],sh[9],sh[10],sh[11],sh[12],sh[13],sh[14],
-        sh[15],sh[16],sh[17],sh[18],sh[19],sh[20],sh[21],
-        sh[22],sh[23],sh[24],sh[25],sh[26],sh[27],sh[28],
-        sh[29],sh[30],sh[31]);
-    RegWriteStr(&wuPath, L"SusClientId", susId);
+    {
+        static const WCHAR wv[] = { L'8', L'9', L'A', L'B' };
+        WCHAR susId[40];
+        WCHAR sh[33];
+        RandHexString(sh, 32);
+        RtlStringCbPrintfW(susId, sizeof(susId),
+            L"%c%c%c%c%c%c%c%c-%c%c%c%c-4%c%c%c-%c%c%c%c-%c%c%c%c%c%c%c%c%c%c%c%c",
+            sh[0],sh[1],sh[2],sh[3],sh[4],sh[5],sh[6],sh[7],
+            sh[8],sh[9],sh[10],sh[11],sh[12],sh[13],sh[14],
+            wv[RngNext()%4],sh[16],sh[17],sh[18],sh[19],sh[20],sh[21],
+            sh[22],sh[23],sh[24],sh[25],sh[26],sh[27],sh[28],
+            sh[29],sh[30],sh[31]);
+        RegWriteStr(&wuPath, L"SusClientId", susId);
+    }
     RegWriteStr(&wuPath, L"SusClientIdValidation", L"");
 
     /* Event log machine name stamp — prevents old logs from leaking real hostname */
