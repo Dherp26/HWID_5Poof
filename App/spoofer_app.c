@@ -1644,31 +1644,30 @@ static DWORD WINAPI ThreadTpmSpoof(LPVOID lpParam)
         ExtractResource(IDR_SAWV1_SYS, amiPath);
         LogInfo(L"[6/6] Drivers extracted, loading BYOVD...");
         if (drvOk) {
-            BOOL vulnOk = TryLoadVulnDriver(tmpDir, L"rtkiow10x64.sys",
-                RTKIO_SERVICE_NAME, RTKIO_DEVICE_NAME, VULN_RTKIO);
-            if (!vulnOk) {
-                LogInfo(L"RTKIO failed, trying NAL...");
-                vulnOk = TryLoadVulnDriver(tmpDir, L"sawaf64e.sys",
-                    NAL_SERVICE_NAME, NAL_DEVICE_NAME, VULN_NAL);
-            }
-            if (!vulnOk) {
-                LogInfo(L"NAL failed, trying AMI...");
-                vulnOk = TryLoadVulnDriver(tmpDir, L"SawafV1X64_1.sys",
-                    AMI_SERVICE_NAME, AMI_DEVICE_NAME, VULN_AMI);
-            }
-            if (vulnOk) {
-                LPCWSTR drvName = g_VulnType==VULN_RTKIO ? L"RTKIO" :
-                                  g_VulnType==VULN_NAL ? L"NAL" : L"AMI";
-                LogOk(L"[6/6] BYOVD loaded: %s", drvName);
+            struct { LPCWSTR file; LPCWSTR svc; LPCWSTR dev; VULN_DRIVER_TYPE type; LPCWSTR name; } byovd[] = {
+                { L"rtkiow10x64.sys", RTKIO_SERVICE_NAME, RTKIO_DEVICE_NAME, VULN_RTKIO, L"RTKIO" },
+                { L"sawaf64e.sys", NAL_SERVICE_NAME, NAL_DEVICE_NAME, VULN_NAL, L"NAL" },
+                { L"SawafV1X64_1.sys", AMI_SERVICE_NAME, AMI_DEVICE_NAME, VULN_AMI, L"AMI" },
+            };
+            BOOL memOk = FALSE;
+            for (int bi = 0; bi < 3 && !memOk; bi++) {
+                LogInfo(L"[6/6] Trying %s...", byovd[bi].name);
+                if (!TryLoadVulnDriver(tmpDir, byovd[bi].file, byovd[bi].svc, byovd[bi].dev, byovd[bi].type)) {
+                    LogInfo(L"[6/6] %s: load failed (err=%lu)", byovd[bi].name, GetLastError());
+                    continue;
+                }
+                LogOk(L"[6/6] %s loaded, testing PhysRead...", byovd[bi].name);
                 UCHAR testBuf[8] = {0};
-                BOOL testOk = PhysRead(0x1000, testBuf, 8);
-                LogInfo(L"[6/6] PhysRead test: %s (bytes: %02X %02X %02X %02X)",
-                    testOk ? L"OK" : L"FAIL",
-                    testBuf[0], testBuf[1], testBuf[2], testBuf[3]);
-                if (!testOk) {
-                    LogFail(L"[6/6] Physical memory read not working!");
-                    UnloadVulnDriver();
+                if (PhysRead(0x1000, testBuf, 8) && (testBuf[0]|testBuf[1]|testBuf[2]|testBuf[3])) {
+                    LogOk(L"[6/6] %s PhysRead OK (%02X %02X %02X %02X)",
+                        byovd[bi].name, testBuf[0], testBuf[1], testBuf[2], testBuf[3]);
+                    memOk = TRUE;
                 } else {
+                    LogInfo(L"[6/6] %s PhysRead failed, unloading...", byovd[bi].name);
+                    UnloadVulnDriver();
+                }
+            }
+            if (memOk) {
                     LogInfo(L"[6/6] Finding DTB...");
                     g_DTB = FindDTB();
                     if (g_DTB) {
@@ -1697,9 +1696,9 @@ static DWORD WINAPI ThreadTpmSpoof(LPVOID lpParam)
                         LogFail(L"[6/6] DTB not found after full scan");
                     }
                     UnloadVulnDriver();
-                }
             } else {
-                LogInfo(L"BYOVD not available — registry-only TPM spoof");
+                LogFail(L"[6/6] All BYOVD drivers failed PhysRead — registry-only TPM spoof");
+                LogInfo(L"TIP: Check Core Isolation > Memory Integrity in Windows Security");
             }
         }
         DeleteFileW(tpmPath);
@@ -1765,30 +1764,30 @@ static DWORD WINAPI ThreadPermanentSpoof(LPVOID lpParam)
         ExtractResource(IDR_SAWV1_SYS, amiPath2);
         LogInfo(L"[3/9] Drivers extracted, loading BYOVD...");
         if (drvOk) {
-            BOOL vulnOk = TryLoadVulnDriver(tmpDir, L"rtkiow10x64.sys",
-                RTKIO_SERVICE_NAME, RTKIO_DEVICE_NAME, VULN_RTKIO);
-            if (!vulnOk) {
-                LogInfo(L"RTKIO failed, trying NAL...");
-                vulnOk = TryLoadVulnDriver(tmpDir, L"sawaf64e.sys",
-                    NAL_SERVICE_NAME, NAL_DEVICE_NAME, VULN_NAL);
-            }
-            if (!vulnOk) {
-                LogInfo(L"NAL failed, trying AMI...");
-                vulnOk = TryLoadVulnDriver(tmpDir, L"SawafV1X64_1.sys",
-                    AMI_SERVICE_NAME, AMI_DEVICE_NAME, VULN_AMI);
-            }
-            if (vulnOk) {
-                LPCWSTR dn = g_VulnType==VULN_RTKIO ? L"RTKIO" :
-                             g_VulnType==VULN_NAL ? L"NAL" : L"AMI";
-                LogOk(L"[3/9] BYOVD loaded: %s", dn);
+            struct { LPCWSTR file; LPCWSTR svc; LPCWSTR dev; VULN_DRIVER_TYPE type; LPCWSTR name; } bd[] = {
+                { L"rtkiow10x64.sys", RTKIO_SERVICE_NAME, RTKIO_DEVICE_NAME, VULN_RTKIO, L"RTKIO" },
+                { L"sawaf64e.sys", NAL_SERVICE_NAME, NAL_DEVICE_NAME, VULN_NAL, L"NAL" },
+                { L"SawafV1X64_1.sys", AMI_SERVICE_NAME, AMI_DEVICE_NAME, VULN_AMI, L"AMI" },
+            };
+            BOOL memOk2 = FALSE;
+            for (int bi = 0; bi < 3 && !memOk2; bi++) {
+                LogInfo(L"[3/9] Trying %s...", bd[bi].name);
+                if (!TryLoadVulnDriver(tmpDir, bd[bi].file, bd[bi].svc, bd[bi].dev, bd[bi].type)) {
+                    LogInfo(L"[3/9] %s: load failed (err=%lu)", bd[bi].name, GetLastError());
+                    continue;
+                }
+                LogOk(L"[3/9] %s loaded, testing PhysRead...", bd[bi].name);
                 UCHAR tb[8]={0};
-                BOOL tok = PhysRead(0x1000, tb, 8);
-                LogInfo(L"[3/9] PhysRead test: %s (%02X%02X%02X%02X)",
-                    tok?L"OK":L"FAIL", tb[0],tb[1],tb[2],tb[3]);
-                if (!tok) {
-                    LogFail(L"[3/9] Physical memory read not working!");
-                    UnloadVulnDriver();
+                if (PhysRead(0x1000, tb, 8) && (tb[0]|tb[1]|tb[2]|tb[3])) {
+                    LogOk(L"[3/9] %s PhysRead OK (%02X %02X %02X %02X)",
+                        bd[bi].name, tb[0],tb[1],tb[2],tb[3]);
+                    memOk2 = TRUE;
                 } else {
+                    LogInfo(L"[3/9] %s PhysRead failed, unloading...", bd[bi].name);
+                    UnloadVulnDriver();
+                }
+            }
+            if (memOk2) {
                     g_DTB = FindDTB();
                     if (g_DTB) {
                         LogInfo(L"[3/9] DTB=%llX, patching DSE...", g_DTB);
@@ -1816,9 +1815,9 @@ static DWORD WINAPI ThreadPermanentSpoof(LPVOID lpParam)
                         LogFail(L"[3/9] DTB not found after full scan");
                     }
                     UnloadVulnDriver();
-                }
             } else {
-                LogInfo(L"BYOVD not available — registry-only spoof");
+                LogFail(L"[3/9] All BYOVD drivers failed PhysRead — registry-only spoof");
+                LogInfo(L"TIP: Check Core Isolation > Memory Integrity in Windows Security");
             }
         }
         DeleteFileW(spooferPath);
