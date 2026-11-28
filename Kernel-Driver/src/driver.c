@@ -37,6 +37,9 @@
  *   - NIC PermanentAddress (hardware MAC, registry)
  *   - NIC NetCfgInstanceId (adapter GUID, registry)
  *   - BIOS description: BIOSVendor, SystemBiosVersion, BaseBoardProduct
+ *   - CPU identity: ProcessorNameString, Identifier, ~MHz, FeatureSet,
+ *     VendorIdentifier, Update Revision (all cores)
+ *   - NtQSI class 1 (SystemProcessorInformation) CPUID signature spoof
  *
  * Cleanup Coverage:
  *   - Registry hardware fingerprint traces
@@ -133,6 +136,7 @@ NTSYSAPI NTSTATUS NTAPI ZwQueryDirectoryFile(
 #define TPM_PT_FIRMWARE_VERSION_2          0x0000010C
 
 /* NtQuerySystemInformation classes */
+#define SystemProcessorInformation         1
 #define SystemFirmwareTableInformation     76
 #define SystemSecureBootInformation        145
 #define SystemSecureBootPolicyInformation  184
@@ -255,6 +259,11 @@ typedef struct _SPOOF_CONFIG {
     WCHAR   BiosVersion[32];
     WCHAR   ProductName[48];
     WCHAR   BoardProduct[48];
+    WCHAR   CpuName[64];
+    WCHAR   CpuIdentifier[64];
+    ULONG   CpuMHz;
+    ULONG   CpuFeatureSet;
+    UCHAR   CpuProcessorId[8];
     WCHAR GpuDesc[64];
     BOOLEAN Valid;
 } SPOOF_CONFIG, *PSPOOF_CONFIG;
@@ -638,6 +647,49 @@ static void GenerateConfig(PSPOOF_CONFIG cfg)
         RtlStringCbPrintfW(cfg->BiosVersion, sizeof(cfg->BiosVersion),
             L"GKCN%uWW(%u.%02u)", 30 + (RngNext() % 40),
             RngNext() % 2 + 1, RngNext() % 60);
+    }
+
+    /* CPU: pick realistic Intel mobile processor identity */
+    {
+        static const struct {
+            const WCHAR *name;
+            const WCHAR *ident;
+            ULONG mhz;
+            ULONG family;
+            ULONG model;
+            ULONG stepping;
+        } cpuModels[] = {
+            { L"11th Gen Intel(R) Core(TM) i7-11800H @ 2.30GHz",
+              L"Intel64 Family 6 Model 141 Stepping 1", 2304, 6, 141, 1 },
+            { L"12th Gen Intel(R) Core(TM) i7-12700H",
+              L"Intel64 Family 6 Model 154 Stepping 3", 2300, 6, 154, 3 },
+            { L"13th Gen Intel(R) Core(TM) i7-13700H",
+              L"Intel64 Family 6 Model 186 Stepping 2", 2400, 6, 186, 2 },
+            { L"13th Gen Intel(R) Core(TM) i9-13900H",
+              L"Intel64 Family 6 Model 186 Stepping 2", 2600, 6, 186, 2 },
+            { L"AMD Ryzen 7 5800H with Radeon Graphics",
+              L"AMD64 Family 25 Model 80 Stepping 0", 3200, 25, 80, 0 },
+            { L"AMD Ryzen 7 6800H with Radeon Graphics",
+              L"AMD64 Family 25 Model 68 Stepping 1", 3200, 25, 68, 1 },
+            { L"AMD Ryzen 9 7945HX with Radeon Graphics",
+              L"AMD64 Family 25 Model 97 Stepping 2", 2500, 25, 97, 2 },
+        };
+        ULONG ci = RngNext() % 7;
+        RtlStringCbCopyW(cfg->CpuName, sizeof(cfg->CpuName), cpuModels[ci].name);
+        RtlStringCbCopyW(cfg->CpuIdentifier, sizeof(cfg->CpuIdentifier), cpuModels[ci].ident);
+        cfg->CpuMHz = cpuModels[ci].mhz + (RngNext() % 200);
+
+        /* Build CPUID-style ProcessorId: EAX(1) in bytes 0-3, EDX(1) in bytes 4-7 */
+        ULONG eax1 = (cpuModels[ci].stepping & 0xF) |
+                      ((cpuModels[ci].model & 0xF) << 4) |
+                      ((cpuModels[ci].family & 0xF) << 8) |
+                      (((cpuModels[ci].model >> 4) & 0xF) << 16) |
+                      (((cpuModels[ci].family > 15 ? cpuModels[ci].family - 15 : 0) & 0xFF) << 20);
+        ULONG edx1 = 0xBFEBFBFF | (RngNext() & 0x00004000);
+        *(PULONG)(cfg->CpuProcessorId + 0) = eax1;
+        *(PULONG)(cfg->CpuProcessorId + 4) = edx1;
+
+        cfg->CpuFeatureSet = edx1;
     }
 
     /* GPU: pick from real NVIDIA models (RTX era, matching modern laptops) */
@@ -1706,6 +1758,42 @@ static NTSTATUS NTAPI HookedNtQuerySystemInformation(
 {
     NTSTATUS st = g_OrigNtQsi(SystemInformationClass, SystemInformation,
         SystemInformationLength, ReturnLength);
+
+    /* Class 1: SystemProcessorInformation — spoof CPUID signature */
+    if (NT_SUCCESS(st) &&
+        SystemInformationClass == SystemProcessorInformation &&
+        SystemInformation && SystemInformationLength >= 12) {
+        __try {
+            /* SYSTEM_PROCESSOR_INFORMATION layout:
+               USHORT ProcessorArchitecture (0)
+               USHORT ProcessorLevel (2) = Family
+               USHORT ProcessorRevision (4) = Model<<8 | Stepping
+               ... */
+            PUSHORT pInfo = (PUSHORT)SystemInformation;
+            BOOLEAN isAmd = (g_Config.CpuIdentifier[0] == L'A');
+            /* ProcessorArchitecture stays (9 = AMD64) */
+            /* ProcessorLevel = Family */
+            ULONG family = isAmd ? 25 : 6;
+            pInfo[1] = (USHORT)family;
+            /* Extract model and stepping from Identifier string */
+            ULONG model = 0, stepping = 0;
+            PWCHAR pModel = wcsstr(g_Config.CpuIdentifier, L"Model ");
+            if (pModel) {
+                pModel += 6;
+                while (*pModel >= L'0' && *pModel <= L'9')
+                    model = model * 10 + (*pModel++ - L'0');
+            }
+            PWCHAR pStep = wcsstr(g_Config.CpuIdentifier, L"Stepping ");
+            if (pStep) {
+                pStep += 9;
+                while (*pStep >= L'0' && *pStep <= L'9')
+                    stepping = stepping * 10 + (*pStep++ - L'0');
+            }
+            pInfo[2] = (USHORT)((model << 8) | (stepping & 0xFF));
+            DbgPrint("[HWID] NtQSI class 1 — CPU info spoofed (Family %u Model %u)\n",
+                family, model);
+        } __except(EXCEPTION_EXECUTE_HANDLER) {}
+    }
 
     /* Class 76: Raw SMBIOS firmware table */
     if (NT_SUCCESS(st) &&
@@ -3303,6 +3391,72 @@ static void ApplyNetworkCardsSpoof(void)
     DbgPrint("[HWID] NetworkCards (%u) + adapter GUID + PermanentAddress patched\n", ncCount);
 }
 
+/* ================================================================
+ *  CPU Identity Spoof — CPUID / ProcessorId / registry
+ *
+ *  Vanguard reads CPU identity from:
+ *  1. Registry: HKLM\HARDWARE\DESCRIPTION\System\CentralProcessor\N
+ *     - ProcessorNameString, Identifier, ~MHz, FeatureSet
+ *  2. WMI Win32_Processor (reads from same registry)
+ *  3. CPUID instruction directly (needs hypervisor to intercept)
+ *
+ *  This patches #1 and #2. For #3, see the VT-x hypervisor note below.
+ * ================================================================ */
+
+static void ApplyCpuSpoof(void)
+{
+    ULONG cpuIdx;
+    for (cpuIdx = 0; cpuIdx < 32; cpuIdx++) {
+        WCHAR cpuPath[256];
+        RtlStringCbPrintfW(cpuPath, sizeof(cpuPath),
+            L"\\Registry\\Machine\\HARDWARE\\DESCRIPTION"
+            L"\\System\\CentralProcessor\\%u", cpuIdx);
+
+        UNICODE_STRING uPath;
+        RtlInitUnicodeString(&uPath, cpuPath);
+        HANDLE hCpu;
+        if (!NT_SUCCESS(RegOpenKey(&uPath, KEY_READ | KEY_WRITE, &hCpu))) break;
+
+        /* ProcessorNameString — the display name */
+        UNICODE_STRING nameVal = RTL_CONSTANT_STRING(L"ProcessorNameString");
+        ZwSetValueKey(hCpu, &nameVal, 0, REG_SZ,
+            g_Config.CpuName,
+            (ULONG)(wcslen(g_Config.CpuName) + 1) * sizeof(WCHAR));
+
+        /* Identifier — "Intel64 Family X Model Y Stepping Z" */
+        UNICODE_STRING identVal = RTL_CONSTANT_STRING(L"Identifier");
+        ZwSetValueKey(hCpu, &identVal, 0, REG_SZ,
+            g_Config.CpuIdentifier,
+            (ULONG)(wcslen(g_Config.CpuIdentifier) + 1) * sizeof(WCHAR));
+
+        /* ~MHz — processor speed */
+        UNICODE_STRING mhzVal = RTL_CONSTANT_STRING(L"~MHz");
+        ZwSetValueKey(hCpu, &mhzVal, 0, REG_DWORD,
+            &g_Config.CpuMHz, sizeof(ULONG));
+
+        /* FeatureSet — CPUID feature flags */
+        UNICODE_STRING featVal = RTL_CONSTANT_STRING(L"FeatureSet");
+        ZwSetValueKey(hCpu, &featVal, 0, REG_DWORD,
+            &g_Config.CpuFeatureSet, sizeof(ULONG));
+
+        /* VendorIdentifier — keep consistent with chosen CPU */
+        UNICODE_STRING vendVal = RTL_CONSTANT_STRING(L"VendorIdentifier");
+        BOOLEAN isAmd = (g_Config.CpuIdentifier[0] == L'A');
+        PWCHAR vendStr = isAmd ? L"AuthenticAMD" : L"GenuineIntel";
+        ZwSetValueKey(hCpu, &vendVal, 0, REG_SZ,
+            vendStr, (ULONG)(wcslen(vendStr) + 1) * sizeof(WCHAR));
+
+        /* Update Revision — microcode version (binary, 8 bytes) */
+        UNICODE_STRING updateVal = RTL_CONSTANT_STRING(L"Update Revision");
+        UCHAR ucodeRev[8] = {0};
+        *(PULONG)(ucodeRev + 4) = 0x40 + (RngNext() % 0x80);
+        ZwSetValueKey(hCpu, &updateVal, 0, REG_BINARY, ucodeRev, 8);
+
+        ZwClose(hCpu);
+    }
+    DbgPrint("[HWID] CPU identity patched for %u cores\n", cpuIdx);
+}
+
 static void ApplyForensicCleanup(void)
 {
     CleanupRegistryTraces();
@@ -3363,6 +3517,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     ApplyMountedDevicesSpoof();
     ApplyDiskEnumSpoof();
     ApplyNetworkCardsSpoof();
+    ApplyCpuSpoof();
 
     /* Phase 2: Monitor EDID serial spoof */
     ApplyEdidSpoof();
