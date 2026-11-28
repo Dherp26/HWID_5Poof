@@ -1402,6 +1402,12 @@ static DWORD WINAPI ThreadUninstall(LPVOID lpParam)
 static DWORD WINAPI ThreadBootDriverInstall(LPVOID lpParam)
 {
     (void)lpParam;
+    __try { return ThreadBootDriverInstallInner(); }
+    __except(EXCEPTION_EXECUTE_HANDLER) { LogFail(L"Boot driver install crashed!"); }
+    return 0;
+}
+static DWORD ThreadBootDriverInstallInner(void)
+{
     LogInfo(L"Boot Driver Install starting...");
 
     WCHAR tmpDir[MAX_PATH];
@@ -1509,6 +1515,7 @@ cleanup_files:
     DeleteFileW(spooferPath);
     DeleteFileW(rtkioPath);
     DeleteFileW(nalPath);
+    DeleteFileW(amiPath);
     RemoveDirectoryW(tmpDir);
     return 0;
 }
@@ -1516,6 +1523,7 @@ cleanup_files:
 static DWORD WINAPI ThreadTpmSpoof(LPVOID lpParam)
 {
     (void)lpParam;
+    __try {
     LogInfo(L"TPM Spoof starting...");
     SeedInit();
     if (!LoadSpoofConfig()) { GenerateSpoofConfig(); SaveSpoofConfig(); }
@@ -1597,12 +1605,16 @@ static DWORD WINAPI ThreadTpmSpoof(LPVOID lpParam)
     LogOk(L"TPM Spoof complete!");
     g_MoboLocked = TRUE;
     InvalidateRect(g_hWnd, NULL, FALSE);
+    } __except(EXCEPTION_EXECUTE_HANDLER) {
+        LogFail(L"TPM Spoof crashed! Check logs.");
+    }
     return 0;
 }
 
 static DWORD WINAPI ThreadPermanentSpoof(LPVOID lpParam)
 {
     (void)lpParam;
+    __try {
     LogInfo(L"Permanent Spoof starting...");
     SeedInit();
     if (!LoadSpoofConfig()) { GenerateSpoofConfig(); SaveSpoofConfig(); LogOk(L"New config generated"); }
@@ -1690,6 +1702,9 @@ static DWORD WINAPI ThreadPermanentSpoof(LPVOID lpParam)
     LogOk(L"Permanent Spoof complete! Reboot to apply volume serial.");
     g_MoboLocked = TRUE;
     InvalidateRect(g_hWnd, NULL, FALSE);
+    } __except(EXCEPTION_EXECUTE_HANDLER) {
+        LogFail(L"Permanent Spoof crashed! Check logs.");
+    }
     return 0;
 }
 
