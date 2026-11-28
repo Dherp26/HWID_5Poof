@@ -2289,6 +2289,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR cmdLine, int cmdSho
     (void)hPrev; (void)cmdLine;
     g_hInst = hInst;
 
+    MessageBoxW(NULL, L"Spoofer starting...", L"Debug", MB_OK);
+
     if (!IsAdmin()) {
         MessageBoxW(NULL,
             L"Must be run as Administrator!\n\nRight-click > Run as administrator",
