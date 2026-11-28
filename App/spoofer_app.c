@@ -1855,18 +1855,22 @@ static HitArea HitTest(int mx, int my)
     if (g_MainTab == TAB_SPOOFER) {
         if (InRect(mx,my, 20, 72, 40, 22)) return HIT_SUB_UEFI;
         if (InRect(mx,my, 65, 72, 30, 22)) return HIT_SUB_EFI;
-        if (InRect(mx,my, 20, 310, 240, 36)) return HIT_BTN_MAIN;
-        if (InRect(mx,my, 20, 240, 240, 20)) return HIT_MOBO_SELECT;
+        { int pY=224, pH=136, lW=250;
+          if (InRect(mx,my, 20, pY+pH-44, lW-10, 36)) return HIT_BTN_MAIN;
+          if (InRect(mx,my, 20, pY+8, lW-10, 24)) return HIT_MOBO_SELECT;
+        }
 
         if (g_SubTab == SUB_EFI) {
-            if (InRect(mx,my, 480, 234, 36, 18)) return HIT_TOGGLE_ETH;
-            if (InRect(mx,my, 480, 262, 36, 18)) return HIT_TOGGLE_GPU;
-            if (InRect(mx,my, 460, 316, 24, 24)) return HIT_BTN_SEED_RAND;
-            if (InRect(mx,my, 490, 316, 24, 24)) return HIT_BTN_SEED_APPLY;
+            int lW=250, rW=WND_W-lW-50, pY=224;
+            if (InRect(mx,my, lW+25+rW-50, pY+10, 36, 18)) return HIT_TOGGLE_ETH;
+            if (InRect(mx,my, lW+25+rW-50, pY+38, 36, 18)) return HIT_TOGGLE_GPU;
+            if (InRect(mx,my, lW+25+rW-56, pY+88, 24, 24)) return HIT_BTN_SEED_RAND;
+            if (InRect(mx,my, lW+25+rW-28, pY+88, 24, 24)) return HIT_BTN_SEED_APPLY;
         }
     }
     else if (g_MainTab == TAB_DEVICE) {
-        if (InRect(mx,my, 150, 350, 260, 36)) return HIT_BTN_CHECKSERIAL;
+        int px=120, py=80, pw=320, ph=300;
+        if (InRect(mx,my, px+20, py+ph-50, pw-40, 36)) return HIT_BTN_CHECKSERIAL;
     }
     else if (g_MainTab == TAB_TOOLS) {
         if (InRect(mx,my, 40, 100, 240, 40)) return HIT_BTN_CLEANUP;
