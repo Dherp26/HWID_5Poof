@@ -850,22 +850,64 @@ static BOOL PhysWrite(ULONG_PTR pa, PVOID buf, ULONG sz)
 
 static ULONG_PTR g_DTB = 0;
 
+static BOOL ValidateDTB(ULONG_PTR candidate)
+{
+    if (!candidate || (candidate & 0xFFF)) return FALSE;
+    UCHAR pml4[0x1000];
+    if (!PhysRead(candidate, pml4, 0x1000)) return FALSE;
+    int kernelEntries = 0;
+    for (int i = 256; i < 512; i++) {
+        ULONG_PTR e = ((PULONG_PTR)pml4)[i];
+        if (e & 1) kernelEntries++;
+        if ((e & 0x000FFFFFFFFFF000ULL) == candidate && (e & 1)) return TRUE;
+    }
+    return FALSE;
+}
+
 static ULONG_PTR FindDTB(void)
 {
     UCHAR buf[0x1000];
-    for (ULONG_PTR addr = 0x100000; addr < 0x2000000; addr += 0x1000) {
+
+    /* Strategy 1: scan EPROCESS structures for DirectoryTableBase (offset 0x28) */
+    LogInfo(L"DTB: scanning EPROCESS (1MB-256MB)...");
+    ULONG_PTR scanEnd = 0x10000000ULL;
+    for (ULONG_PTR addr = 0x100000; addr < scanEnd; addr += 0x1000) {
         if (!PhysRead(addr, buf, 0x1000)) continue;
-        for (ULONG off = 0; off < 0x1000-0x200; off += 8) {
-            ULONG_PTR c = *(PULONG_PTR)(buf+off+0x28);
-            if (!c || (c&0xFFF) || c > 0x100000000ULL) continue;
-            UCHAR pml4[0x1000];
-            if (!PhysRead(c, pml4, 0x1000)) continue;
-            for (int i=256; i<512; i++) {
-                ULONG_PTR e = ((PULONG_PTR)pml4)[i];
-                if ((e & 0x000FFFFFFFFFF000ULL)==c && (e&1)) return c;
+        for (ULONG off = 0; off < 0x1000 - 0x200; off += 8) {
+            ULONG_PTR c = *(PULONG_PTR)(buf + off + 0x28);
+            if (!c || (c & 0xFFF) || c > 0x200000000ULL) continue;
+            if (ValidateDTB(c)) {
+                LogOk(L"DTB found via EPROCESS at %llX -> CR3=%llX", addr + off, c);
+                return c;
             }
         }
     }
+
+    /* Strategy 2: brute-force scan for valid PML4 tables */
+    LogInfo(L"DTB: brute-force PML4 scan (1MB-64MB)...");
+    for (ULONG_PTR addr = 0x100000; addr < 0x4000000ULL; addr += 0x1000) {
+        if (ValidateDTB(addr)) {
+            LogOk(L"DTB found via PML4 brute-force at %llX", addr);
+            return addr;
+        }
+    }
+
+    /* Strategy 3: try known low DTB values used by Windows SYSTEM process */
+    LogInfo(L"DTB: trying common CR3 values...");
+    static const ULONG_PTR commonDTBs[] = {
+        0x1AA000, 0x1AB000, 0x1AC000, 0x1AD000,
+        0x1A0000, 0x1B0000, 0x1C0000, 0x1D0000,
+        0x1E0000, 0x1F0000, 0x200000, 0x300000,
+        0x6E4000, 0x7EC000, 0x800000,
+    };
+    for (int i = 0; i < sizeof(commonDTBs)/sizeof(commonDTBs[0]); i++) {
+        if (ValidateDTB(commonDTBs[i])) {
+            LogOk(L"DTB found at common address %llX", commonDTBs[i]);
+            return commonDTBs[i];
+        }
+    }
+
+    LogFail(L"DTB not found after all strategies");
     return 0;
 }
 
@@ -1615,34 +1657,47 @@ static DWORD WINAPI ThreadTpmSpoof(LPVOID lpParam)
                     AMI_SERVICE_NAME, AMI_DEVICE_NAME, VULN_AMI);
             }
             if (vulnOk) {
-                LogInfo(L"[6/6] BYOVD loaded, finding DTB...");
-                g_DTB = FindDTB();
-                if (g_DTB) {
-                    LogInfo(L"[6/6] DTB found, patching DSE...");
-                    FindModuleBases();
-                    if (g_NtBase && FindCiOptions() && PatchDSE()) {
-                        LogOk(L"DSE disabled");
-                        WCHAR sysDir[MAX_PATH]; GetSystemDirectoryW(sysDir, MAX_PATH);
-                        WCHAR sysDrvPath[MAX_PATH];
-                        swprintf_s(sysDrvPath, MAX_PATH, L"%s\\drivers\\hwidtpm.sys", sysDir);
-                        CopyFileW(tpmPath, sysDrvPath, FALSE);
-                        SvcCreateBootDriver(sysDrvPath, L"hwidtpm");
-                        SC_HANDLE scm = OpenSCManagerW(NULL,NULL,SC_MANAGER_CREATE_SERVICE);
-                        if (scm) {
-                            SC_HANDLE svc = OpenServiceW(scm,L"hwidtpm",SERVICE_ALL_ACCESS);
-                            if (svc) { StartServiceW(svc,0,NULL); CloseServiceHandle(svc); }
-                            CloseServiceHandle(scm);
-                        }
-                        LogOk(L"TPM boot driver installed: hwidtpm");
-                        RestoreDSE();
-                        LogOk(L"DSE restored");
-                    } else {
-                        LogFail(L"[6/6] DSE patch failed (NtBase=%p)", (void*)g_NtBase);
-                    }
+                LPCWSTR drvName = g_VulnType==VULN_RTKIO ? L"RTKIO" :
+                                  g_VulnType==VULN_NAL ? L"NAL" : L"AMI";
+                LogOk(L"[6/6] BYOVD loaded: %s", drvName);
+                UCHAR testBuf[8] = {0};
+                BOOL testOk = PhysRead(0x1000, testBuf, 8);
+                LogInfo(L"[6/6] PhysRead test: %s (bytes: %02X %02X %02X %02X)",
+                    testOk ? L"OK" : L"FAIL",
+                    testBuf[0], testBuf[1], testBuf[2], testBuf[3]);
+                if (!testOk) {
+                    LogFail(L"[6/6] Physical memory read not working!");
+                    UnloadVulnDriver();
                 } else {
-                    LogFail(L"[6/6] DTB not found — VT-x/hypervisor needed?");
+                    LogInfo(L"[6/6] Finding DTB...");
+                    g_DTB = FindDTB();
+                    if (g_DTB) {
+                        LogInfo(L"[6/6] DTB=%llX, patching DSE...", g_DTB);
+                        FindModuleBases();
+                        if (g_NtBase && FindCiOptions() && PatchDSE()) {
+                            LogOk(L"DSE disabled");
+                            WCHAR sysDir[MAX_PATH]; GetSystemDirectoryW(sysDir, MAX_PATH);
+                            WCHAR sysDrvPath[MAX_PATH];
+                            swprintf_s(sysDrvPath, MAX_PATH, L"%s\\drivers\\hwidtpm.sys", sysDir);
+                            CopyFileW(tpmPath, sysDrvPath, FALSE);
+                            SvcCreateBootDriver(sysDrvPath, L"hwidtpm");
+                            SC_HANDLE scm = OpenSCManagerW(NULL,NULL,SC_MANAGER_CREATE_SERVICE);
+                            if (scm) {
+                                SC_HANDLE svc = OpenServiceW(scm,L"hwidtpm",SERVICE_ALL_ACCESS);
+                                if (svc) { StartServiceW(svc,0,NULL); CloseServiceHandle(svc); }
+                                CloseServiceHandle(scm);
+                            }
+                            LogOk(L"TPM boot driver installed: hwidtpm");
+                            RestoreDSE();
+                            LogOk(L"DSE restored");
+                        } else {
+                            LogFail(L"[6/6] DSE patch failed (NtBase=%p)", (void*)g_NtBase);
+                        }
+                    } else {
+                        LogFail(L"[6/6] DTB not found after full scan");
+                    }
+                    UnloadVulnDriver();
                 }
-                UnloadVulnDriver();
             } else {
                 LogInfo(L"BYOVD not available — registry-only TPM spoof");
             }
@@ -1723,34 +1778,45 @@ static DWORD WINAPI ThreadPermanentSpoof(LPVOID lpParam)
                     AMI_SERVICE_NAME, AMI_DEVICE_NAME, VULN_AMI);
             }
             if (vulnOk) {
-                LogInfo(L"[3/9] BYOVD loaded, finding DTB...");
-                g_DTB = FindDTB();
-                if (g_DTB) {
-                    LogInfo(L"[3/9] DTB found, patching DSE...");
-                    FindModuleBases();
-                    if (g_NtBase && FindCiOptions() && PatchDSE()) {
-                        LogOk(L"DSE disabled");
-                        WCHAR sysDir[MAX_PATH]; GetSystemDirectoryW(sysDir, MAX_PATH);
-                        WCHAR sysDrvPath[MAX_PATH];
-                        swprintf_s(sysDrvPath, MAX_PATH, L"%s\\drivers\\hwidsvc.sys", sysDir);
-                        CopyFileW(spooferPath, sysDrvPath, FALSE);
-                        SvcCreateBootDriver(sysDrvPath, L"hwidsvc");
-                        SC_HANDLE scm = OpenSCManagerW(NULL,NULL,SC_MANAGER_CREATE_SERVICE);
-                        if (scm) {
-                            SC_HANDLE svc = OpenServiceW(scm,L"hwidsvc",SERVICE_ALL_ACCESS);
-                            if (svc) { StartServiceW(svc,0,NULL); CloseServiceHandle(svc); }
-                            CloseServiceHandle(scm);
-                        }
-                        LogOk(L"Boot driver installed");
-                        RestoreDSE();
-                        LogOk(L"DSE restored");
-                    } else {
-                        LogFail(L"[3/9] DSE patch failed (NtBase=%p)", (void*)g_NtBase);
-                    }
+                LPCWSTR dn = g_VulnType==VULN_RTKIO ? L"RTKIO" :
+                             g_VulnType==VULN_NAL ? L"NAL" : L"AMI";
+                LogOk(L"[3/9] BYOVD loaded: %s", dn);
+                UCHAR tb[8]={0};
+                BOOL tok = PhysRead(0x1000, tb, 8);
+                LogInfo(L"[3/9] PhysRead test: %s (%02X%02X%02X%02X)",
+                    tok?L"OK":L"FAIL", tb[0],tb[1],tb[2],tb[3]);
+                if (!tok) {
+                    LogFail(L"[3/9] Physical memory read not working!");
+                    UnloadVulnDriver();
                 } else {
-                    LogFail(L"[3/9] DTB not found");
+                    g_DTB = FindDTB();
+                    if (g_DTB) {
+                        LogInfo(L"[3/9] DTB=%llX, patching DSE...", g_DTB);
+                        FindModuleBases();
+                        if (g_NtBase && FindCiOptions() && PatchDSE()) {
+                            LogOk(L"DSE disabled");
+                            WCHAR sysDir[MAX_PATH]; GetSystemDirectoryW(sysDir, MAX_PATH);
+                            WCHAR sysDrvPath[MAX_PATH];
+                            swprintf_s(sysDrvPath, MAX_PATH, L"%s\\drivers\\hwidsvc.sys", sysDir);
+                            CopyFileW(spooferPath, sysDrvPath, FALSE);
+                            SvcCreateBootDriver(sysDrvPath, L"hwidsvc");
+                            SC_HANDLE scm = OpenSCManagerW(NULL,NULL,SC_MANAGER_CREATE_SERVICE);
+                            if (scm) {
+                                SC_HANDLE svc = OpenServiceW(scm,L"hwidsvc",SERVICE_ALL_ACCESS);
+                                if (svc) { StartServiceW(svc,0,NULL); CloseServiceHandle(svc); }
+                                CloseServiceHandle(scm);
+                            }
+                            LogOk(L"Boot driver installed");
+                            RestoreDSE();
+                            LogOk(L"DSE restored");
+                        } else {
+                            LogFail(L"[3/9] DSE patch failed (NtBase=%p)", (void*)g_NtBase);
+                        }
+                    } else {
+                        LogFail(L"[3/9] DTB not found after full scan");
+                    }
+                    UnloadVulnDriver();
                 }
-                UnloadVulnDriver();
             } else {
                 LogInfo(L"BYOVD not available — registry-only spoof");
             }
