@@ -2156,13 +2156,20 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
     switch (msg) {
     case WM_CREATE:
         g_hWnd = hWnd;
-        SeedInit();
-        DetectMotherboard();
-        AddLog(COL_GREEN, L"Logged in");
+        __try {
+            SeedInit();
+            DetectMotherboard();
+        } __except(EXCEPTION_EXECUTE_HANDLER) {
+            /* ignore crash in init — continue with defaults */
+        }
+        AddLog(COL_GREEN, L"Ready");
         return 0;
 
     case WM_PAINT:
-        OnPaint(hWnd);
+        __try { OnPaint(hWnd); }
+        __except(EXCEPTION_EXECUTE_HANDLER) {
+            PAINTSTRUCT ps2; BeginPaint(hWnd, &ps2); EndPaint(hWnd, &ps2);
+        }
         return 0;
 
     case WM_ERASEBKGND:
@@ -2289,8 +2296,6 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR cmdLine, int cmdSho
     (void)hPrev; (void)cmdLine;
     g_hInst = hInst;
 
-    MessageBoxW(NULL, L"Spoofer starting...", L"Debug", MB_OK);
-
     if (!IsAdmin()) {
         MessageBoxW(NULL,
             L"Must be run as Administrator!\n\nRight-click > Run as administrator",
@@ -2344,6 +2349,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR cmdLine, int cmdSho
     SetLayeredWindowAttributes(hWnd, 0, 255, LWA_ALPHA);
     ShowWindow(hWnd, SW_SHOW);
     UpdateWindow(hWnd);
+    SetForegroundWindow(hWnd);
 
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0)) {
