@@ -1538,33 +1538,54 @@ cleanup_files:
 static DWORD WINAPI ThreadTpmSpoof(LPVOID lpParam)
 {
     (void)lpParam;
-    __try {
     LogInfo(L"TPM Spoof starting...");
+
     LogInfo(L"[1/6] SeedInit...");
-    SeedInit();
+    __try { SeedInit(); } __except(EXCEPTION_EXECUTE_HANDLER) {
+        LogFail(L"CRASH at [1/6] SeedInit (0x%08X)", GetExceptionCode());
+        return 1;
+    }
     LogOk(L"[1/6] SeedInit done");
+
     LogInfo(L"[2/6] LoadSpoofConfig...");
-    if (!LoadSpoofConfig()) {
-        LogInfo(L"[2/6] No saved config, generating new...");
-        GenerateSpoofConfig();
-        SaveSpoofConfig();
+    __try {
+        if (!LoadSpoofConfig()) {
+            LogInfo(L"[2/6] Generating new config...");
+            GenerateSpoofConfig();
+            SaveSpoofConfig();
+        }
+    } __except(EXCEPTION_EXECUTE_HANDLER) {
+        LogFail(L"CRASH at [2/6] Config (0x%08X)", GetExceptionCode());
+        return 1;
     }
     LogOk(L"[2/6] Config ready");
-    LogInfo(L"[3/6] SpoofSmbiosRegistry...");
-    SpoofSmbiosRegistry();
-    LogOk(L"[3/6] SMBIOS done");
-    LogInfo(L"[4/6] SpoofBiosRegistry...");
-    SpoofBiosRegistry();
-    LogOk(L"[4/6] BIOS done");
-    LogInfo(L"[5/6] SpoofSecureBootRegistry...");
-    SpoofSecureBootRegistry();
-    LogOk(L"[5/6] SecureBoot done");
-    LogInfo(L"[6/6] Installing TPM driver...");
 
-    /* Try installing TPM boot driver if embedded */
+    LogInfo(L"[3/6] SpoofSmbiosRegistry...");
+    __try { SpoofSmbiosRegistry(); } __except(EXCEPTION_EXECUTE_HANDLER) {
+        LogFail(L"CRASH at [3/6] SMBIOS (0x%08X)", GetExceptionCode());
+        return 1;
+    }
+    LogOk(L"[3/6] SMBIOS done");
+
+    LogInfo(L"[4/6] SpoofBiosRegistry...");
+    __try { SpoofBiosRegistry(); } __except(EXCEPTION_EXECUTE_HANDLER) {
+        LogFail(L"CRASH at [4/6] BIOS reg (0x%08X)", GetExceptionCode());
+        return 1;
+    }
+    LogOk(L"[4/6] BIOS done");
+
+    LogInfo(L"[5/6] SpoofSecureBootRegistry...");
+    __try { SpoofSecureBootRegistry(); } __except(EXCEPTION_EXECUTE_HANDLER) {
+        LogFail(L"CRASH at [5/6] SecureBoot (0x%08X)", GetExceptionCode());
+        return 1;
+    }
+    LogOk(L"[5/6] SecureBoot done");
+
+    LogInfo(L"[6/6] Installing TPM driver...");
+    __try {
     HRSRC hTest = FindResourceW(g_hInst, MAKEINTRESOURCE(IDR_TPM_SYS), RT_RCDATA);
     if (hTest) {
-        LogInfo(L"TPM driver embedded — installing boot driver...");
+        LogInfo(L"TPM driver embedded — extracting...");
         WCHAR tmpDir[MAX_PATH];
         GetTempDriverDir(tmpDir, MAX_PATH);
         WCHAR tpmPath[MAX_PATH], rtkioPath[MAX_PATH], nalPath[MAX_PATH];
@@ -1579,6 +1600,7 @@ static DWORD WINAPI ThreadTpmSpoof(LPVOID lpParam)
         ExtractResource(IDR_RTKIO_SYS, rtkioPath);
         ExtractResource(IDR_NAL_SYS, nalPath);
         ExtractResource(IDR_SAWV1_SYS, amiPath);
+        LogInfo(L"[6/6] Drivers extracted, loading BYOVD...");
         if (drvOk) {
             BOOL vulnOk = TryLoadVulnDriver(tmpDir, L"rtkiow10x64.sys",
                 RTKIO_SERVICE_NAME, RTKIO_DEVICE_NAME, VULN_RTKIO);
@@ -1593,8 +1615,10 @@ static DWORD WINAPI ThreadTpmSpoof(LPVOID lpParam)
                     AMI_SERVICE_NAME, AMI_DEVICE_NAME, VULN_AMI);
             }
             if (vulnOk) {
+                LogInfo(L"[6/6] BYOVD loaded, finding DTB...");
                 g_DTB = FindDTB();
                 if (g_DTB) {
+                    LogInfo(L"[6/6] DTB found, patching DSE...");
                     FindModuleBases();
                     if (g_NtBase && FindCiOptions() && PatchDSE()) {
                         LogOk(L"DSE disabled");
@@ -1612,7 +1636,11 @@ static DWORD WINAPI ThreadTpmSpoof(LPVOID lpParam)
                         LogOk(L"TPM boot driver installed: hwidtpm");
                         RestoreDSE();
                         LogOk(L"DSE restored");
+                    } else {
+                        LogFail(L"[6/6] DSE patch failed (NtBase=%p)", (void*)g_NtBase);
                     }
+                } else {
+                    LogFail(L"[6/6] DTB not found — VT-x/hypervisor needed?");
                 }
                 UnloadVulnDriver();
             } else {
@@ -1623,19 +1651,25 @@ static DWORD WINAPI ThreadTpmSpoof(LPVOID lpParam)
         DeleteFileW(rtkioPath);
         DeleteFileW(nalPath);
         RemoveDirectoryW(tmpDir);
+    } else {
+        LogInfo(L"[6/6] No TPM driver embedded, registry-only mode");
+    }
+    } __except(EXCEPTION_EXECUTE_HANDLER) {
+        LogFail(L"CRASH at [6/6] driver install (0x%08X)", GetExceptionCode());
+        return 1;
     }
 
+    __try {
     STARTUPINFOW si = {sizeof(si)}; PROCESS_INFORMATION pi;
     si.dwFlags = STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
     WCHAR cmd[] = L"cmd /c del /q /f %SYSTEMROOT%\\Prefetch\\*.pf >nul 2>&1";
     CreateProcessW(NULL,cmd,NULL,NULL,FALSE,CREATE_NO_WINDOW,NULL,NULL,&si,&pi);
     WaitForSingleObject(pi.hProcess,5000); CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+    } __except(EXCEPTION_EXECUTE_HANDLER) { /* ignore prefetch cleanup crash */ }
+
     LogOk(L"TPM Spoof complete!");
     g_MoboLocked = TRUE;
     InvalidateRect(g_hWnd, NULL, FALSE);
-    } __except(EXCEPTION_EXECUTE_HANDLER) {
-        LogFail(L"TPM Spoof crashed! Check logs.");
-    }
     return 0;
 }
 
