@@ -210,16 +210,26 @@ typedef NTSTATUS (NTAPI *pNtQuerySystemInformation)(ULONG, PVOID, ULONG, PULONG)
  *  Logging
  * ================================================================ */
 
+static WCHAR g_LogPath[MAX_PATH] = {0};
 static void WriteLogFile(const WCHAR *time, const WCHAR *text, const WCHAR *level)
 {
-    static WCHAR logPath[MAX_PATH] = {0};
-    if (!logPath[0]) {
-        GetModuleFileNameW(NULL, logPath, MAX_PATH);
-        WCHAR *slash = wcsrchr(logPath, L'\\');
-        if (slash) wcscpy_s(slash + 1, MAX_PATH - (slash + 1 - logPath), L"spoofer.log");
-        else wcscpy_s(logPath, MAX_PATH, L"spoofer.log");
+    if (!g_LogPath[0]) {
+        /* Try EXE directory first */
+        GetModuleFileNameW(NULL, g_LogPath, MAX_PATH);
+        WCHAR *slash = wcsrchr(g_LogPath, L'\\');
+        if (slash) wcscpy_s(slash + 1, MAX_PATH - (slash + 1 - g_LogPath), L"spoofer.log");
+        else wcscpy_s(g_LogPath, MAX_PATH, L"spoofer.log");
+        /* Test if writable */
+        FILE *test = _wfopen(g_LogPath, L"a");
+        if (test) { fclose(test); }
+        else {
+            /* Fallback to TEMP */
+            WCHAR tmp[MAX_PATH];
+            GetTempPathW(MAX_PATH, tmp);
+            swprintf_s(g_LogPath, MAX_PATH, L"%sspoofer.log", tmp);
+        }
     }
-    FILE *f = _wfopen(logPath, L"a, ccs=UTF-8");
+    FILE *f = _wfopen(g_LogPath, L"a, ccs=UTF-8");
     if (f) { fwprintf(f, L"[%s] %s: %s\n", time, level, text); fclose(f); }
 }
 
@@ -3285,6 +3295,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR cmdLine, int cmdSho
     ShowWindow(hWnd, SW_SHOW);
     UpdateWindow(hWnd);
     SetForegroundWindow(hWnd);
+
+    /* Force init log path and show it */
+    LogInfo(L"Log file: %s", g_LogPath[0] ? g_LogPath : L"(init pending)");
 
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0)) {
