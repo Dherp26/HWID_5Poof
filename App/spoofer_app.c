@@ -1454,11 +1454,14 @@ static BOOL ValidateDTB(ULONG_PTR candidate)
     UCHAR pml4[0x1000];
     if (!PhysRead(candidate, pml4, 0x1000)) return FALSE;
     int kernelEntries = 0;
+    BOOL selfRef = FALSE;
     for (int i = 256; i < 512; i++) {
         ULONG_PTR e = ((PULONG_PTR)pml4)[i];
         if (e & 1) kernelEntries++;
-        if ((e & 0x000FFFFFFFFFF000ULL) == candidate && (e & 1)) return TRUE;
+        if ((e & 0x000FFFFFFFFFF000ULL) == candidate && (e & 1)) selfRef = TRUE;
     }
+    /* Real kernel PML4 has many present entries (20+); KPTI user shadow has very few */
+    if (selfRef && kernelEntries >= 10) return TRUE;
     return FALSE;
 }
 
@@ -1466,24 +1469,31 @@ static ULONG_PTR FindDTB(void)
 {
     UCHAR buf[0x1000];
 
-    /* Strategy 1: scan EPROCESS structures for DirectoryTableBase (offset 0x28) */
-    LogInfo(L"DTB: scanning EPROCESS (1MB-256MB)...");
-    ULONG_PTR scanEnd = 0x10000000ULL;
+    /* Strategy 1: scan EPROCESS for DirectoryTableBase at multiple offsets */
+    LogInfo(L"DTB: scanning EPROCESS (1MB-512MB)...");
+    ULONG_PTR scanEnd = 0x20000000ULL;
+    /* Windows versions use different KPROCESS.DirectoryTableBase offsets */
+    static const ULONG dtbOffsets[] = { 0x28, 0x20, 0x18 };
+    int nOffsets = sizeof(dtbOffsets)/sizeof(dtbOffsets[0]);
     for (ULONG_PTR addr = 0x100000; addr < scanEnd; addr += 0x1000) {
         if (!PhysRead(addr, buf, 0x1000)) continue;
         for (ULONG off = 0; off < 0x1000 - 0x200; off += 8) {
-            ULONG_PTR c = *(PULONG_PTR)(buf + off + 0x28);
-            if (!c || (c & 0xFFF) || c > 0x200000000ULL) continue;
-            if (ValidateDTB(c)) {
-                LogOk(L"DTB found via EPROCESS at %llX -> CR3=%llX", addr + off, c);
-                return c;
+            for (int oi = 0; oi < nOffsets; oi++) {
+                if (off + dtbOffsets[oi] + 8 > 0x1000) continue;
+                ULONG_PTR c = *(PULONG_PTR)(buf + off + dtbOffsets[oi]);
+                if (!c || (c & 0xFFF) || c > 0x800000000ULL) continue;
+                if (ValidateDTB(c)) {
+                    LogOk(L"DTB found via EPROCESS at %llX+0x%X -> CR3=%llX",
+                        (ULONG64)(addr + off), dtbOffsets[oi], (ULONG64)c);
+                    return c;
+                }
             }
         }
     }
 
     /* Strategy 2: brute-force scan for valid PML4 tables */
-    LogInfo(L"DTB: brute-force PML4 scan (1MB-64MB)...");
-    for (ULONG_PTR addr = 0x100000; addr < 0x4000000ULL; addr += 0x1000) {
+    LogInfo(L"DTB: brute-force PML4 scan (1MB-256MB)...");
+    for (ULONG_PTR addr = 0x100000; addr < 0x10000000ULL; addr += 0x1000) {
         if (ValidateDTB(addr)) {
             LogOk(L"DTB found via PML4 brute-force at %llX", addr);
             return addr;
