@@ -1611,27 +1611,59 @@ static BOOL FindCiOptions(void)
     ULONG_PTR ciInit = (ULONG_PTR)GetProcAddress(hCi, "CiInitialize");
     LogInfo(L"FindCiOptions: ciLocal=%p ciInit=%p", (void*)ciLocal, (void*)ciInit);
     if (!ciInit) { LogFail(L"FindCiOptions: CiInitialize export not found"); FreeLibrary(hCi); return FALSE; }
+
+    /* Dump first 64 bytes of CiInitialize for pattern analysis */
+    {
+        PUCHAR b = (PUCHAR)ciInit;
+        LogInfo(L"CiInit dump: %02X%02X%02X%02X %02X%02X%02X%02X %02X%02X%02X%02X %02X%02X%02X%02X",
+            b[0],b[1],b[2],b[3],b[4],b[5],b[6],b[7],b[8],b[9],b[10],b[11],b[12],b[13],b[14],b[15]);
+        LogInfo(L"CiInit+10: %02X%02X%02X%02X %02X%02X%02X%02X %02X%02X%02X%02X %02X%02X%02X%02X",
+            b[16],b[17],b[18],b[19],b[20],b[21],b[22],b[23],b[24],b[25],b[26],b[27],b[28],b[29],b[30],b[31]);
+        LogInfo(L"CiInit+20: %02X%02X%02X%02X %02X%02X%02X%02X %02X%02X%02X%02X %02X%02X%02X%02X",
+            b[32],b[33],b[34],b[35],b[36],b[37],b[38],b[39],b[40],b[41],b[42],b[43],b[44],b[45],b[46],b[47]);
+        LogInfo(L"CiInit+30: %02X%02X%02X%02X %02X%02X%02X%02X %02X%02X%02X%02X %02X%02X%02X%02X",
+            b[48],b[49],b[50],b[51],b[52],b[53],b[54],b[55],b[56],b[57],b[58],b[59],b[60],b[61],b[62],b[63]);
+    }
+
+    /* Extended scan: 0x1000 bytes, multiple patterns */
     ULONG candidates=0;
-    for (ULONG off=0; off<0x200; off++) {
+    for (ULONG off=0; off<0x1000; off++) {
         PUCHAR p = (PUCHAR)ciInit+off;
-        if ((p[0]==0x89&&p[1]==0x0D)||(p[0]==0x89&&p[1]==0x05)) {
-            INT32 disp = *(INT32*)(p+2);
-            ULONG_PTR tLocal = (ULONG_PTR)(p+6)+disp;
-            ULONG_PTR tRVA = tLocal - ciLocal;
-            ULONG_PTR kVA = g_CiBase + tRVA;
-            ULONG val=0;
-            BOOL readOk = KRead(kVA,&val,4);
-            candidates++;
-            LogInfo(L"FindCiOptions: candidate %lu off=0x%X op=%02X%02X RVA=%llX kVA=%llX read=%s val=0x%X",
-                candidates, off, p[0], p[1], (ULONG64)tRVA, (ULONG64)kVA, readOk?L"OK":L"FAIL", val);
-            if (readOk && (val==0x6||val==0x26||val==0x0E||val==0x1E)) {
-                g_CiOptionsVA=kVA; g_CiOptionsOrig=val;
-                LogOk(L"FindCiOptions: FOUND g_CiOptions @ %llX = 0x%X", (ULONG64)kVA, val);
-                FreeLibrary(hCi); return TRUE;
-            }
+        INT32 disp; ULONG_PTR tLocal, tRVA, kVA; ULONG val=0; BOOL readOk;
+        int instrLen = 0;
+
+        /* Pattern 1: 89 0D/05 disp32 — mov [rip+disp], ecx/eax (6 bytes) */
+        if ((p[0]==0x89&&p[1]==0x0D)||(p[0]==0x89&&p[1]==0x05))
+            instrLen = 6;
+        /* Pattern 2: 44 89 05/0D disp32 — mov [rip+disp], r8d/r9d (7 bytes, REX.R) */
+        else if (p[0]==0x44&&((p[1]==0x89&&p[2]==0x05)||(p[1]==0x89&&p[2]==0x0D)))
+            instrLen = 7;
+        /* Pattern 3: C7 05 disp32 imm32 — mov dword [rip+disp], imm32 (10 bytes) */
+        else if (p[0]==0xC7&&p[1]==0x05)
+            instrLen = 10;
+        else continue;
+
+        int dispOff = (instrLen == 7) ? 3 : 2;
+        int nextLen = (instrLen == 7) ? 7 : (instrLen == 10) ? 10 : 6;
+        disp = *(INT32*)(p+dispOff);
+        tLocal = (ULONG_PTR)(p+nextLen)+disp;
+        tRVA = tLocal - ciLocal;
+        kVA = g_CiBase + tRVA;
+        readOk = KRead(kVA,&val,4);
+        candidates++;
+
+        if (candidates <= 10) {
+            LogInfo(L"FindCiOptions: #%lu off=0x%X bytes=%02X%02X%02X RVA=%llX kVA=%llX read=%s val=0x%X",
+                candidates, off, p[0], p[1], p[2], (ULONG64)tRVA, (ULONG64)kVA, readOk?L"OK":L"FAIL", val);
+        }
+
+        if (readOk && (val==0x6||val==0x26||val==0x0E||val==0x1E||val==0x8||val==0x28)) {
+            g_CiOptionsVA=kVA; g_CiOptionsOrig=val;
+            LogOk(L"FindCiOptions: FOUND g_CiOptions @ %llX = 0x%X", (ULONG64)kVA, val);
+            FreeLibrary(hCi); return TRUE;
         }
     }
-    LogFail(L"FindCiOptions: scanned 0x200 bytes, %lu candidates, none matched", candidates);
+    LogFail(L"FindCiOptions: scanned 0x1000 bytes, %lu candidates, none matched", candidates);
     FreeLibrary(hCi);
     return FALSE;
 }
