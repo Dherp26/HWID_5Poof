@@ -759,6 +759,7 @@ static LPCWSTR g_NalDevNames[] = {
 
 static DWORD g_AmiWorkingIoctl = 0;
 static BOOL  g_NalKvaSupport = FALSE;
+static BOOL  g_PhysDbg = TRUE;
 
 /* NAL command-based protocol: read/write kernel VA directly (no MmMapIoSpace, no PFN corruption) */
 #define NAL_CMD_READ_DWORD  0x0F
@@ -890,7 +891,6 @@ static BOOL SvcCreateBootDriver(LPCWSTR driverPath, LPCWSTR serviceName)
     return ok;
 }
 
-static BOOL g_PhysDbg = TRUE;
 static DWORD g_ProbesDoneFor = 0xFFFF;
 
 static void CheckHVCIStatus(void)
