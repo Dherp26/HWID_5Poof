@@ -1501,42 +1501,56 @@ static BOOL ValidateDTB(ULONG_PTR candidate)
     return (selfRef && kernelEntries >= 20);
 }
 
+/* Quick check: does PML4[idx_for_NtBase] have Present bit? Avoids full ValidateDTB */
+static BOOL QuickPML4Check(ULONG_PTR candidate)
+{
+    if (!g_NtBase) return TRUE; /* can't filter, let ValidateDTB decide */
+    ULONG idx = (ULONG)((g_NtBase >> 39) & 0x1FF);
+    ULONG_PTR e = 0;
+    if (!PhysRead(candidate + idx * 8, &e, 8)) return FALSE;
+    return (e & 1) ? TRUE : FALSE;
+}
+
 static ULONG_PTR FindDTB(void)
 {
     UCHAR buf[0x1000];
+    ULONG tested = 0;
 
-    /* Strategy 1: scan EPROCESS for DirectoryTableBase at multiple offsets */
-    LogInfo(L"DTB: scanning EPROCESS (1MB-512MB)...");
-    ULONG_PTR scanEnd = 0x20000000ULL;
-    /* Windows versions use different KPROCESS.DirectoryTableBase offsets */
-    static const ULONG dtbOffsets[] = { 0x28, 0x20, 0x18 };
-    int nOffsets = sizeof(dtbOffsets)/sizeof(dtbOffsets[0]);
+    /* Strategy 1: scan EPROCESS for DirectoryTableBase (offset 0x28) */
+    LogInfo(L"DTB: scanning EPROCESS (1MB-256MB)...");
+    ULONG_PTR scanEnd = 0x10000000ULL;
     for (ULONG_PTR addr = 0x100000; addr < scanEnd; addr += 0x1000) {
+        if ((addr & 0x1FFFFFF) == 0)
+            LogInfo(L"DTB: scanning %lluMB... (%lu candidates tested)", (ULONG64)(addr>>20), tested);
         if (!PhysRead(addr, buf, 0x1000)) continue;
+        /* Only check offset 0x28 (standard KPROCESS.DirectoryTableBase) */
         for (ULONG off = 0; off < 0x1000 - 0x200; off += 8) {
-            for (int oi = 0; oi < nOffsets; oi++) {
-                if (off + dtbOffsets[oi] + 8 > 0x1000) continue;
-                ULONG_PTR c = *(PULONG_PTR)(buf + off + dtbOffsets[oi]);
-                if (!c || (c & 0xFFF) || c > 0x800000000ULL) continue;
-                if (ValidateDTB(c)) {
-                    LogOk(L"DTB found via EPROCESS at %llX+0x%X -> CR3=%llX",
-                        (ULONG64)(addr + off), dtbOffsets[oi], (ULONG64)c);
-                    return c;
-                }
+            if (off + 0x28 + 8 > 0x1000) continue;
+            ULONG_PTR c = *(PULONG_PTR)(buf + off + 0x28);
+            if (!c || (c & 0xFFF) || c > 0x800000000ULL) continue;
+            /* Quick filter: check if PML4 entry for ntoskrnl VA is present */
+            if (!QuickPML4Check(c)) continue;
+            tested++;
+            if (ValidateDTB(c)) {
+                LogOk(L"DTB found via EPROCESS at %llX+0x28 -> CR3=%llX (tested %lu)",
+                    (ULONG64)(addr + off), (ULONG64)c, tested);
+                return c;
             }
         }
     }
 
-    /* Strategy 2: brute-force scan for valid PML4 tables */
-    LogInfo(L"DTB: brute-force PML4 scan (1MB-256MB)...");
-    for (ULONG_PTR addr = 0x100000; addr < 0x10000000ULL; addr += 0x1000) {
+    /* Strategy 2: brute-force — every page-aligned address IS a PML4 candidate */
+    LogInfo(L"DTB: brute-force PML4 scan (1MB-64MB)...");
+    for (ULONG_PTR addr = 0x100000; addr < 0x4000000ULL; addr += 0x1000) {
+        if (!QuickPML4Check(addr)) continue;
+        tested++;
         if (ValidateDTB(addr)) {
-            LogOk(L"DTB found via PML4 brute-force at %llX", addr);
+            LogOk(L"DTB found via PML4 brute-force at %llX (tested %lu)", (ULONG64)addr, tested);
             return addr;
         }
     }
 
-    /* Strategy 3: try known low DTB values used by Windows SYSTEM process */
+    /* Strategy 3: common low DTB values */
     LogInfo(L"DTB: trying common CR3 values...");
     static const ULONG_PTR commonDTBs[] = {
         0x1AA000, 0x1AB000, 0x1AC000, 0x1AD000,
@@ -1546,12 +1560,12 @@ static ULONG_PTR FindDTB(void)
     };
     for (int i = 0; i < sizeof(commonDTBs)/sizeof(commonDTBs[0]); i++) {
         if (ValidateDTB(commonDTBs[i])) {
-            LogOk(L"DTB found at common address %llX", commonDTBs[i]);
+            LogOk(L"DTB found at common address %llX", (ULONG64)commonDTBs[i]);
             return commonDTBs[i];
         }
     }
 
-    LogFail(L"DTB not found after all strategies");
+    LogFail(L"DTB not found after all strategies (tested %lu candidates)", tested);
     return 0;
 }
 
