@@ -1494,7 +1494,7 @@ static BOOL PhysWrite(ULONG_PTR pa, PVOID buf, ULONG sz)
 
 static ULONG_PTR g_DTB = 0;
 static ULONG_PTR g_NtBase=0, g_CiBase=0;
-static ULONG g_CiSize=0;
+static ULONG g_NtSize=0, g_CiSize=0;
 
 /* Quick V2P that takes an explicit DTB (doesn't use g_DTB) */
 static ULONG_PTR V2P_WithDTB(ULONG_PTR dtb, ULONG_PTR va)
@@ -1727,8 +1727,8 @@ static void FindModuleBases(void)
         PCHAR name = (PCHAR)(m->Modules[i].FullPathName + m->Modules[i].OffsetToFileName);
         if (_stricmp(name,"ntoskrnl.exe")==0||_stricmp(name,"ntkrnlmp.exe")==0||
             _stricmp(name,"ntkrnlpa.exe")==0||_stricmp(name,"ntkrpamp.exe")==0)
-            { g_NtBase = (ULONG_PTR)m->Modules[i].ImageBase;
-              LogInfo(L"FindModuleBases: ntoskrnl @ %p size=%lu", (void*)g_NtBase, m->Modules[i].ImageSize); }
+            { g_NtBase = (ULONG_PTR)m->Modules[i].ImageBase; g_NtSize = m->Modules[i].ImageSize;
+              LogInfo(L"FindModuleBases: ntoskrnl @ %p size=%lu", (void*)g_NtBase, g_NtSize); }
         if (_stricmp(name,"CI.dll")==0||_stricmp(name,"ci.dll")==0)
             { g_CiBase = (ULONG_PTR)m->Modules[i].ImageBase; g_CiSize = m->Modules[i].ImageSize;
               LogInfo(L"FindModuleBases: CI.dll @ %p size=%lu", (void*)g_CiBase, g_CiSize); }
@@ -1744,8 +1744,112 @@ static void FindModuleBases(void)
 }
 
 static ULONG_PTR g_CiOptionsVA=0;
+static ULONG_PTR g_CiOptionsPA=0;
 static ULONG g_CiOptionsOrig=0;
 static BOOLEAN g_DsePatched=FALSE;
+
+/* ===== Direct Physical DSE Bypass — no DTB needed ===== */
+
+static ULONG_PTR FindPEPhysical(ULONG targetSize, LPCWSTR name)
+{
+    LogInfo(L"FindPEPhys: scanning for %s (SizeOfImage=%u)...", name, targetSize);
+    ULONG checked = 0;
+    for (ULONG_PTR addr = 0x200000; addr < 0x20000000ULL; addr += 0x200000) {
+        USHORT mz = 0;
+        if (!PhysRead(addr, &mz, 2) || mz != 0x5A4D) continue;
+        LONG lfanew = 0;
+        if (!PhysRead(addr + 0x3C, &lfanew, 4)) continue;
+        if (lfanew < 0 || lfanew > 0x1000) continue;
+        ULONG sig = 0;
+        if (!PhysRead(addr + lfanew, &sig, 4) || sig != 0x4550) continue;
+        ULONG soi = 0;
+        if (!PhysRead(addr + lfanew + 0x50, &soi, 4)) continue;
+        checked++;
+        if (soi == targetSize) {
+            LogOk(L"FindPEPhys: %s at PA=%llX (checked %lu PEs)", name, (ULONG64)addr, checked);
+            return addr;
+        }
+    }
+    LogFail(L"FindPEPhys: %s not found (checked %lu PEs in 2MB-512MB)", name, checked);
+    return 0;
+}
+
+static BOOL DirectDSEBypass(void)
+{
+    if (!g_CiBase || !g_CiSize) { LogFail(L"DirectDSE: no CiBase/CiSize"); return FALSE; }
+
+    /* Step 1: find ci.dll in physical memory (large pages → 2MB-aligned, contiguous) */
+    ULONG_PTR ciPhys = FindPEPhysical(g_CiSize, L"ci.dll");
+    if (!ciPhys) {
+        LogFail(L"DirectDSE: ci.dll not found physically (may not use large pages)");
+        return FALSE;
+    }
+
+    /* Step 2: load ci.dll locally to find CiInitialize RVA + g_CiOptions RVA */
+    HMODULE hCi = LoadLibraryExW(L"ci.dll", NULL, DONT_RESOLVE_DLL_REFERENCES);
+    if (!hCi) { LogFail(L"DirectDSE: LoadLibrary ci.dll failed"); return FALSE; }
+    ULONG_PTR ciLocal = (ULONG_PTR)hCi;
+    ULONG_PTR ciInit = (ULONG_PTR)GetProcAddress(hCi, "CiInitialize");
+    if (!ciInit) { LogFail(L"DirectDSE: CiInitialize export not found"); FreeLibrary(hCi); return FALSE; }
+
+    ULONG_PTR ciInitRVA = ciInit - ciLocal;
+    LogInfo(L"DirectDSE: CiInitialize RVA=0x%llX", (ULONG64)ciInitRVA);
+
+    /* Step 3: scan CiInitialize for mov [rip+disp] pattern → g_CiOptions RVA */
+    ULONG_PTR ciOptionsRVA = 0;
+    for (ULONG off = 0; off < 0x1000; off++) {
+        PUCHAR p = (PUCHAR)ciInit + off;
+        INT32 disp; int instrLen = 0, dispOff, nextLen;
+
+        if ((p[0]==0x89&&p[1]==0x0D)||(p[0]==0x89&&p[1]==0x05))
+            { instrLen = 6; dispOff = 2; nextLen = 6; }
+        else if (p[0]==0x44&&((p[1]==0x89&&p[2]==0x05)||(p[1]==0x89&&p[2]==0x0D)))
+            { instrLen = 7; dispOff = 3; nextLen = 7; }
+        else if (p[0]==0xC7&&p[1]==0x05)
+            { instrLen = 10; dispOff = 2; nextLen = 10; }
+        else continue;
+
+        disp = *(INT32*)(p + dispOff);
+        ULONG_PTR tLocal = (ULONG_PTR)(p + nextLen) + disp;
+        ULONG_PTR tRVA = tLocal - ciLocal;
+
+        /* Verify: read from physical ci.dll at this RVA */
+        ULONG val = 0;
+        if (!PhysRead(ciPhys + tRVA, &val, 4)) continue;
+        if (val==0x6||val==0x26||val==0x0E||val==0x1E||val==0x8||val==0x28) {
+            ciOptionsRVA = tRVA;
+            g_CiOptionsOrig = val;
+            LogOk(L"DirectDSE: g_CiOptions RVA=0x%llX PA=%llX val=0x%X",
+                (ULONG64)tRVA, (ULONG64)(ciPhys+tRVA), val);
+            break;
+        }
+    }
+    FreeLibrary(hCi);
+    if (!ciOptionsRVA) { LogFail(L"DirectDSE: g_CiOptions pattern not found"); return FALSE; }
+
+    /* Step 4: patch g_CiOptions to 0 via physical write */
+    g_CiOptionsPA = ciPhys + ciOptionsRVA;
+    g_CiOptionsVA = g_CiBase + ciOptionsRVA;
+    ULONG zero = 0;
+    if (!PhysWrite(g_CiOptionsPA, &zero, 4)) { LogFail(L"DirectDSE: PhysWrite failed"); return FALSE; }
+
+    /* Verify */
+    ULONG check = 0xFFFF;
+    PhysRead(g_CiOptionsPA, &check, 4);
+    if (check != 0) { LogFail(L"DirectDSE: verify failed (read back 0x%X)", check); return FALSE; }
+
+    g_DsePatched = TRUE;
+    LogOk(L"DirectDSE: g_CiOptions patched to 0 (was 0x%X)", g_CiOptionsOrig);
+    return TRUE;
+}
+
+static void DirectDSERestore(void)
+{
+    if (!g_DsePatched || !g_CiOptionsPA) return;
+    PhysWrite(g_CiOptionsPA, &g_CiOptionsOrig, 4);
+    g_DsePatched = FALSE;
+    LogInfo(L"DirectDSE: restored g_CiOptions to 0x%X", g_CiOptionsOrig);
+}
 
 static BOOL FindCiOptions(void)
 {
@@ -2360,19 +2464,12 @@ static DWORD ThreadBootDriverInstallInner(void)
     if (!vulnOk) { LogFail(L"BYOVD failed (all 3 drivers)"); goto cleanup_files; }
     LogOk(L"BYOVD loaded");
 
-    /* Phase 2: DTB */
+    /* Phase 2: Direct DSE bypass (no DTB needed) */
     FindModuleBases();
     if (!g_NtBase) { LogFail(L"ntoskrnl not found"); UnloadVulnDriver(); goto cleanup_files; }
-    LogInfo(L"Finding DTB (NtBase=%llX)...", (ULONG64)g_NtBase);
-    g_DTB = FindDTB();
-    if (!g_DTB) { LogFail(L"DTB not found"); UnloadVulnDriver(); goto cleanup_files; }
-    LogOk(L"DTB found");
-
-    /* Phase 3: DSE */
-    LogInfo(L"DSE bypass...");
-    if (!FindCiOptions()) { LogFail(L"g_CiOptions not found"); UnloadVulnDriver(); goto cleanup_files; }
-    if (!PatchDSE()) { LogFail(L"DSE patch failed"); UnloadVulnDriver(); goto cleanup_files; }
-    LogOk(L"DSE disabled");
+    LogInfo(L"Direct DSE bypass (NtBase=%llX, CiBase=%llX)...", (ULONG64)g_NtBase, (ULONG64)g_CiBase);
+    if (!DirectDSEBypass()) { LogFail(L"DSE bypass failed"); UnloadVulnDriver(); goto cleanup_files; }
+    LogOk(L"DSE disabled (direct physical)");
 
     /* Phase 4: Install boot driver */
     SeedInit();
@@ -2382,11 +2479,11 @@ static DWORD ThreadBootDriverInstallInner(void)
         swprintf_s(sysDrvPath, MAX_PATH, L"%s\\drivers\\hwidsvc.sys", sysDir);
         if (!CopyFileW(spooferPath, sysDrvPath, FALSE)) {
             LogFail(L"Failed to copy driver to System32");
-            RestoreDSE(); UnloadVulnDriver(); goto cleanup_files;
+            DirectDSERestore(); UnloadVulnDriver(); goto cleanup_files;
         }
         if (!SvcCreateBootDriver(sysDrvPath, L"hwidsvc")) {
             LogFail(L"Boot driver registration failed");
-            RestoreDSE(); UnloadVulnDriver(); goto cleanup_files;
+            DirectDSERestore(); UnloadVulnDriver(); goto cleanup_files;
         }
         LogOk(L"Boot driver registered: hwidsvc");
 
@@ -2399,7 +2496,7 @@ static DWORD ThreadBootDriverInstallInner(void)
     }
 
     /* Phase 5: Restore DSE */
-    RestoreDSE();
+    DirectDSERestore();
     LogOk(L"DSE restored");
     UnloadVulnDriver();
 
@@ -2521,31 +2618,25 @@ static DWORD WINAPI ThreadTpmSpoof(LPVOID lpParam)
             }
             if (memOk) {
                     FindModuleBases();
-                    LogInfo(L"[6/6] Finding DTB (NtBase=%llX)...", (ULONG64)g_NtBase);
-                    g_DTB = FindDTB();
-                    if (g_DTB) {
-                        LogInfo(L"[6/6] DTB=%llX, patching DSE...", g_DTB);
-                        if (g_NtBase && FindCiOptions() && PatchDSE()) {
-                            LogOk(L"DSE disabled");
-                            WCHAR sysDir[MAX_PATH]; GetSystemDirectoryW(sysDir, MAX_PATH);
-                            WCHAR sysDrvPath[MAX_PATH];
-                            swprintf_s(sysDrvPath, MAX_PATH, L"%s\\drivers\\hwidtpm.sys", sysDir);
-                            CopyFileW(tpmPath, sysDrvPath, FALSE);
-                            SvcCreateBootDriver(sysDrvPath, L"hwidtpm");
-                            SC_HANDLE scm = OpenSCManagerW(NULL,NULL,SC_MANAGER_CREATE_SERVICE);
-                            if (scm) {
-                                SC_HANDLE svc = OpenServiceW(scm,L"hwidtpm",SERVICE_ALL_ACCESS);
-                                if (svc) { StartServiceW(svc,0,NULL); CloseServiceHandle(svc); }
-                                CloseServiceHandle(scm);
-                            }
-                            LogOk(L"TPM boot driver installed: hwidtpm");
-                            RestoreDSE();
-                            LogOk(L"DSE restored");
-                        } else {
-                            LogFail(L"[6/6] DSE patch failed (NtBase=%p)", (void*)g_NtBase);
+                    LogInfo(L"[6/6] Direct DSE bypass (NtBase=%llX)...", (ULONG64)g_NtBase);
+                    if (g_NtBase && DirectDSEBypass()) {
+                        LogOk(L"DSE disabled (direct physical)");
+                        WCHAR sysDir[MAX_PATH]; GetSystemDirectoryW(sysDir, MAX_PATH);
+                        WCHAR sysDrvPath[MAX_PATH];
+                        swprintf_s(sysDrvPath, MAX_PATH, L"%s\\drivers\\hwidtpm.sys", sysDir);
+                        CopyFileW(tpmPath, sysDrvPath, FALSE);
+                        SvcCreateBootDriver(sysDrvPath, L"hwidtpm");
+                        SC_HANDLE scm = OpenSCManagerW(NULL,NULL,SC_MANAGER_CREATE_SERVICE);
+                        if (scm) {
+                            SC_HANDLE svc = OpenServiceW(scm,L"hwidtpm",SERVICE_ALL_ACCESS);
+                            if (svc) { StartServiceW(svc,0,NULL); CloseServiceHandle(svc); }
+                            CloseServiceHandle(scm);
                         }
+                        LogOk(L"TPM boot driver installed: hwidtpm");
+                        DirectDSERestore();
+                        LogOk(L"DSE restored");
                     } else {
-                        LogFail(L"[6/6] DTB not found after full scan");
+                        LogFail(L"[6/6] DSE bypass failed (NtBase=%p)", (void*)g_NtBase);
                     }
                     UnloadVulnDriver();
             } else {
@@ -2642,31 +2733,25 @@ static DWORD WINAPI ThreadPermanentSpoof(LPVOID lpParam)
             }
             if (memOk2) {
                     FindModuleBases();
-                    LogInfo(L"[3/9] Finding DTB (NtBase=%llX)...", (ULONG64)g_NtBase);
-                    g_DTB = FindDTB();
-                    if (g_DTB) {
-                        LogInfo(L"[3/9] DTB=%llX, patching DSE...", g_DTB);
-                        if (g_NtBase && FindCiOptions() && PatchDSE()) {
-                            LogOk(L"DSE disabled");
-                            WCHAR sysDir[MAX_PATH]; GetSystemDirectoryW(sysDir, MAX_PATH);
-                            WCHAR sysDrvPath[MAX_PATH];
-                            swprintf_s(sysDrvPath, MAX_PATH, L"%s\\drivers\\hwidsvc.sys", sysDir);
-                            CopyFileW(spooferPath, sysDrvPath, FALSE);
-                            SvcCreateBootDriver(sysDrvPath, L"hwidsvc");
-                            SC_HANDLE scm = OpenSCManagerW(NULL,NULL,SC_MANAGER_CREATE_SERVICE);
-                            if (scm) {
-                                SC_HANDLE svc = OpenServiceW(scm,L"hwidsvc",SERVICE_ALL_ACCESS);
-                                if (svc) { StartServiceW(svc,0,NULL); CloseServiceHandle(svc); }
-                                CloseServiceHandle(scm);
-                            }
-                            LogOk(L"Boot driver installed");
-                            RestoreDSE();
-                            LogOk(L"DSE restored");
-                        } else {
-                            LogFail(L"[3/9] DSE patch failed (NtBase=%p)", (void*)g_NtBase);
+                    LogInfo(L"[3/9] Direct DSE bypass (NtBase=%llX)...", (ULONG64)g_NtBase);
+                    if (g_NtBase && DirectDSEBypass()) {
+                        LogOk(L"DSE disabled (direct physical)");
+                        WCHAR sysDir[MAX_PATH]; GetSystemDirectoryW(sysDir, MAX_PATH);
+                        WCHAR sysDrvPath[MAX_PATH];
+                        swprintf_s(sysDrvPath, MAX_PATH, L"%s\\drivers\\hwidsvc.sys", sysDir);
+                        CopyFileW(spooferPath, sysDrvPath, FALSE);
+                        SvcCreateBootDriver(sysDrvPath, L"hwidsvc");
+                        SC_HANDLE scm = OpenSCManagerW(NULL,NULL,SC_MANAGER_CREATE_SERVICE);
+                        if (scm) {
+                            SC_HANDLE svc = OpenServiceW(scm,L"hwidsvc",SERVICE_ALL_ACCESS);
+                            if (svc) { StartServiceW(svc,0,NULL); CloseServiceHandle(svc); }
+                            CloseServiceHandle(scm);
                         }
+                        LogOk(L"Boot driver installed");
+                        DirectDSERestore();
+                        LogOk(L"DSE restored");
                     } else {
-                        LogFail(L"[3/9] DTB not found after full scan");
+                        LogFail(L"[3/9] DSE bypass failed (NtBase=%p)", (void*)g_NtBase);
                     }
                     UnloadVulnDriver();
             } else {
