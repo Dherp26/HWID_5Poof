@@ -1559,39 +1559,25 @@ static ULONG_PTR MapPhysRegion(ULONG_PTR physAddr, ULONG size)
 
 static ULONG_PTR FindDTB(void)
 {
-    ULONG tested = 0;
-    #define DTB_CHUNK (0x200000) /* 2MB chunks to minimize MAP calls */
+    ULONG tested = 0, mapCalls = 0;
+    #define DTB_CHUNK (0x10000) /* 64KB chunks — safe for driver, 4K MAPs for 256MB */
+    #define DTB_MAX_MAPS 5000  /* safety limit to prevent kernel pool exhaustion */
 
     /* Strategy 1: scan EPROCESS for DirectoryTableBase (offset 0x28) */
-    LogInfo(L"DTB: scanning EPROCESS (1MB-256MB, 2MB chunks)...");
+    LogInfo(L"DTB: scanning EPROCESS (1MB-256MB, 64KB chunks)...");
     ULONG_PTR scanEnd = 0x10000000ULL;
     for (ULONG_PTR chunk = 0x100000; chunk < scanEnd; chunk += DTB_CHUNK) {
-        if ((chunk & 0x1FFFFFF) == 0)
-            LogInfo(L"DTB: scanning %lluMB... (%lu tested)", (ULONG64)(chunk>>20), tested);
-        ULONG_PTR chunkVA = MapPhysRegion(chunk, DTB_CHUNK);
-        if (!chunkVA) {
-            /* Fallback: read page by page if big MAP fails */
-            UCHAR buf[0x1000];
-            for (ULONG_PTR addr = chunk; addr < chunk + DTB_CHUNK && addr < scanEnd; addr += 0x1000) {
-                if (!PhysRead(addr, buf, 0x1000)) continue;
-                for (ULONG off = 0; off < 0x1000 - 0x200; off += 8) {
-                    if (off + 0x28 + 8 > 0x1000) continue;
-                    ULONG_PTR c = *(PULONG_PTR)(buf + off + 0x28);
-                    if (!c || (c & 0xFFF) || c > 0x800000000ULL) continue;
-                    if (!QuickPML4Check(c)) continue;
-                    tested++;
-                    if (ValidateDTB(c)) {
-                        LogOk(L"DTB found at %llX+0x28 -> CR3=%llX (tested %lu)",
-                            (ULONG64)(addr+off), (ULONG64)c, tested);
-                        return c;
-                    }
-                }
-            }
-            continue;
+        if (mapCalls >= DTB_MAX_MAPS) {
+            LogFail(L"DTB: MAP limit reached (%lu), stopping scan", mapCalls);
+            break;
         }
-        /* Scan 2MB chunk from mapped VA — ZERO extra MAP calls */
+        if ((chunk & 0xFFFFFF) == 0)
+            LogInfo(L"DTB: %lluMB... (%lu maps, %lu tested)", (ULONG64)(chunk>>20), mapCalls, tested);
+        ULONG_PTR chunkVA = MapPhysRegion(chunk, DTB_CHUNK);
+        if (!chunkVA) continue;
+        mapCalls++;
         __try {
-            for (ULONG_PTR pageOff = 0; pageOff < DTB_CHUNK; pageOff += 0x1000) {
+            for (ULONG pageOff = 0; pageOff < DTB_CHUNK; pageOff += 0x1000) {
                 PUCHAR page = (PUCHAR)(chunkVA + pageOff);
                 for (ULONG off = 0; off < 0x1000 - 0x200; off += 8) {
                     if (off + 0x28 + 8 > 0x1000) continue;
@@ -1600,8 +1586,8 @@ static ULONG_PTR FindDTB(void)
                     if (!QuickPML4Check(c)) continue;
                     tested++;
                     if (ValidateDTB(c)) {
-                        LogOk(L"DTB found at %llX+0x28 -> CR3=%llX (tested %lu)",
-                            (ULONG64)(chunk+pageOff+off), (ULONG64)c, tested);
+                        LogOk(L"DTB found at %llX+0x28 -> CR3=%llX (%lu maps, %lu tested)",
+                            (ULONG64)(chunk+pageOff+off), (ULONG64)c, mapCalls, tested);
                         return c;
                     }
                 }
