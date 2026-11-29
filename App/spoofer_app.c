@@ -1553,8 +1553,19 @@ static BOOL KWrite(ULONG_PTR va, PVOID buf, ULONG sz)
 static ULONG_PTR g_NtBase=0, g_CiBase=0;
 static ULONG g_CiSize=0;
 
+static void EnableDebugPrivilege(void)
+{
+    HANDLE hToken;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES|TOKEN_QUERY, &hToken)) return;
+    TOKEN_PRIVILEGES tp; tp.PrivilegeCount = 1; tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+    LookupPrivilegeValueW(NULL, SE_DEBUG_NAME, &tp.Privileges[0].Luid);
+    AdjustTokenPrivileges(hToken, FALSE, &tp, sizeof(tp), NULL, NULL);
+    CloseHandle(hToken);
+}
+
 static void FindModuleBases(void)
 {
+    EnableDebugPrivilege();
     pNtQuerySystemInformation NtQSI = (pNtQuerySystemInformation)
         GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQuerySystemInformation");
     if (!NtQSI) { LogFail(L"FindModuleBases: NtQSI not found"); return; }
