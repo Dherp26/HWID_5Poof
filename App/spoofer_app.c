@@ -1559,7 +1559,7 @@ static ULONG_PTR MapPhysRegion(ULONG_PTR physAddr, ULONG size)
 
 static ULONG_PTR FindDTB(void)
 {
-    ULONG mapCalls = 0;
+    ULONG mapCalls = 0, tested = 0;
     #define DTB_CHUNK (0x10000) /* 64KB chunks */
     #define DTB_MAX_CANDIDATES 256
 
