@@ -1604,26 +1604,34 @@ static BOOLEAN g_DsePatched=FALSE;
 
 static BOOL FindCiOptions(void)
 {
-    if (!g_CiBase||!g_CiSize) return FALSE;
+    if (!g_CiBase||!g_CiSize) { LogFail(L"FindCiOptions: no CiBase/CiSize"); return FALSE; }
     HMODULE hCi = LoadLibraryExW(L"ci.dll", NULL, DONT_RESOLVE_DLL_REFERENCES);
-    if (!hCi) return FALSE;
+    if (!hCi) { LogFail(L"FindCiOptions: LoadLibrary ci.dll failed err=%lu", GetLastError()); return FALSE; }
     ULONG_PTR ciLocal = (ULONG_PTR)hCi;
     ULONG_PTR ciInit = (ULONG_PTR)GetProcAddress(hCi, "CiInitialize");
-    if (ciInit) {
-        for (ULONG off=0; off<0x200; off++) {
-            PUCHAR p = (PUCHAR)ciInit+off;
-            if ((p[0]==0x89&&p[1]==0x0D)||(p[0]==0x89&&p[1]==0x05)) {
-                INT32 disp = *(INT32*)(p+2);
-                ULONG_PTR tLocal = (ULONG_PTR)(p+6)+disp;
-                ULONG_PTR tRVA = tLocal - ciLocal;
-                ULONG_PTR kVA = g_CiBase + tRVA;
-                ULONG val=0;
-                if (KRead(kVA,&val,4) && (val==0x6||val==0x26||val==0x0E||val==0x1E)) {
-                    g_CiOptionsVA=kVA; g_CiOptionsOrig=val; FreeLibrary(hCi); return TRUE;
-                }
+    LogInfo(L"FindCiOptions: ciLocal=%p ciInit=%p", (void*)ciLocal, (void*)ciInit);
+    if (!ciInit) { LogFail(L"FindCiOptions: CiInitialize export not found"); FreeLibrary(hCi); return FALSE; }
+    ULONG candidates=0;
+    for (ULONG off=0; off<0x200; off++) {
+        PUCHAR p = (PUCHAR)ciInit+off;
+        if ((p[0]==0x89&&p[1]==0x0D)||(p[0]==0x89&&p[1]==0x05)) {
+            INT32 disp = *(INT32*)(p+2);
+            ULONG_PTR tLocal = (ULONG_PTR)(p+6)+disp;
+            ULONG_PTR tRVA = tLocal - ciLocal;
+            ULONG_PTR kVA = g_CiBase + tRVA;
+            ULONG val=0;
+            BOOL readOk = KRead(kVA,&val,4);
+            candidates++;
+            LogInfo(L"FindCiOptions: candidate %lu off=0x%X op=%02X%02X RVA=%llX kVA=%llX read=%s val=0x%X",
+                candidates, off, p[0], p[1], (ULONG64)tRVA, (ULONG64)kVA, readOk?L"OK":L"FAIL", val);
+            if (readOk && (val==0x6||val==0x26||val==0x0E||val==0x1E)) {
+                g_CiOptionsVA=kVA; g_CiOptionsOrig=val;
+                LogOk(L"FindCiOptions: FOUND g_CiOptions @ %llX = 0x%X", (ULONG64)kVA, val);
+                FreeLibrary(hCi); return TRUE;
             }
         }
     }
+    LogFail(L"FindCiOptions: scanned 0x200 bytes, %lu candidates, none matched", candidates);
     FreeLibrary(hCi);
     return FALSE;
 }
