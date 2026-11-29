@@ -879,9 +879,8 @@ static void ProbeDriverIoctls(void)
             LogInfo(L"  MAP(16in,8out) EXACT: %s err=%lu ret=%lu VA=%llX",
                 ok?L"OK":L"FAIL", GetLastError(), ret, (ULONG64)exactVA);
             if (ok && exactVA) {
-                struct { ULONG_PTR VA; ULONG Size; ULONG Pad; } unm = { exactVA, 0x1000, 0 };
-                DeviceIoControl(g_hDev, 0x80002004, &unm, 16, NULL, 0, &ret, NULL);
-                LogInfo(L"  UNMAP OK");
+                /* Skip UNMAP in probe: MmUnmapIoSpace BSODs on RAM (PFN_LIST_CORRUPT) */
+                LogInfo(L"  MAP OK — UNMAP skipped (PFN_LIST_CORRUPT fix)");
             }
         }
     }
@@ -948,11 +947,8 @@ static BOOL PhysRead(ULONG_PTR pa, PVOID buf, ULONG sz)
                 if (!DeviceIoControl(g_hDev, g_RtkioWorkingIoctl, &mapIn,16, &mapVA,8, &ret, NULL)) return FALSE;
                 if (!mapVA) return FALSE;
                 __try { RtlCopyMemory(buf, (PVOID)(mapVA+off), sz); }
-                __except(EXCEPTION_EXECUTE_HANDLER) {
-                    struct { ULONG_PTR VA; ULONG Size; ULONG Pad; } unm = { mapVA, mapSz, 0 };
-                    DeviceIoControl(g_hDev,IOCTL_RTKIO_UNMAP,&unm,16,NULL,0,&ret,NULL); return FALSE; }
-                struct { ULONG_PTR VA; ULONG Size; ULONG Pad; } unm = { mapVA, mapSz, 0 };
-                DeviceIoControl(g_hDev,IOCTL_RTKIO_UNMAP,&unm,16,NULL,0,&ret,NULL);
+                __except(EXCEPTION_EXECUTE_HANDLER) { return FALSE; }
+                /* Skip UNMAP: driver uses MmUnmapIoSpace which BSODs on RAM pages (PFN_LIST_CORRUPT) */
                 return TRUE;
             } else if (g_RtkioMapIoctl == 1) {
                 RTKIO_MAP_IN in = { alignPA, mapSz };
@@ -1041,11 +1037,8 @@ static BOOL PhysRead(ULONG_PTR pa, PVOID buf, ULONG sz)
             }
             if (ioc && mapVA) {
                 __try { RtlCopyMemory(buf, (PVOID)(mapVA+off), sz); }
-                __except(EXCEPTION_EXECUTE_HANDLER) {
-                    struct { ULONG_PTR VA; ULONG Size; ULONG Pad; } unm = { mapVA, mapSz, 0 };
-                    DeviceIoControl(g_hDev,IOCTL_RTKIO_UNMAP,&unm,16,NULL,0,&ret,NULL); return FALSE; }
-                struct { ULONG_PTR VA; ULONG Size; ULONG Pad; } unm = { mapVA, mapSz, 0 };
-                DeviceIoControl(g_hDev,IOCTL_RTKIO_UNMAP,&unm,16,NULL,0,&ret,NULL);
+                __except(EXCEPTION_EXECUTE_HANDLER) { return FALSE; }
+                /* Skip UNMAP: MmUnmapIoSpace BSODs on RAM pages (PFN_LIST_CORRUPT) */
                 if(g_PhysDbg) { LogOk(L"RTKIO exact read OK PA=%llX VA=%llX", (ULONG64)pa, (ULONG64)mapVA); g_PhysDbg=FALSE; }
                 g_RtkioMapIoctl = 9; g_RtkioWorkingIoctl = ioctls[ioc?0:1]; return TRUE;
             }
@@ -1335,11 +1328,8 @@ static BOOL PhysWrite(ULONG_PTR pa, PVOID buf, ULONG sz)
             if (!DeviceIoControl(g_hDev, ioctl, &mapIn,16, &mapVA,8, &ret, NULL)) return FALSE;
             if (!mapVA) return FALSE;
             __try { RtlCopyMemory((PVOID)(mapVA+off), buf, sz); }
-            __except(EXCEPTION_EXECUTE_HANDLER) {
-                struct { ULONG_PTR VA; ULONG Size; ULONG Pad; } unm = { mapVA, mapSz, 0 };
-                DeviceIoControl(g_hDev,IOCTL_RTKIO_UNMAP,&unm,16,NULL,0,&ret,NULL); return FALSE; }
-            struct { ULONG_PTR VA; ULONG Size; ULONG Pad; } unm = { mapVA, mapSz, 0 };
-            DeviceIoControl(g_hDev,IOCTL_RTKIO_UNMAP,&unm,16,NULL,0,&ret,NULL);
+            __except(EXCEPTION_EXECUTE_HANDLER) { return FALSE; }
+            /* Skip UNMAP: MmUnmapIoSpace BSODs on RAM pages (PFN_LIST_CORRUPT) */
             return TRUE;
         }
         if (g_RtkioMapIoctl == 3) {
