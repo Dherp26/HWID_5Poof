@@ -1557,17 +1557,32 @@ static void FindModuleBases(void)
 {
     pNtQuerySystemInformation NtQSI = (pNtQuerySystemInformation)
         GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQuerySystemInformation");
-    ULONG needed=0; NtQSI(SystemModuleInformation, NULL, 0, &needed);
-    RTL_PROCESS_MODULES *m = (RTL_PROCESS_MODULES*)malloc(needed);
-    if (!m) return;
-    if (NtQSI(SystemModuleInformation, m, needed, &needed) != 0) { free(m); return; }
+    if (!NtQSI) { LogFail(L"FindModuleBases: NtQSI not found"); return; }
+    ULONG needed=0;
+    NTSTATUS st = NtQSI(SystemModuleInformation, NULL, 0, &needed);
+    LogInfo(L"FindModuleBases: NtQSI probe status=0x%08X needed=%lu", (ULONG)st, needed);
+    if (!needed) { LogFail(L"FindModuleBases: needed=0"); return; }
+    RTL_PROCESS_MODULES *m = (RTL_PROCESS_MODULES*)malloc(needed + 0x1000);
+    if (!m) { LogFail(L"FindModuleBases: malloc failed"); return; }
+    st = NtQSI(SystemModuleInformation, m, needed + 0x1000, &needed);
+    if (st != 0) { LogFail(L"FindModuleBases: NtQSI failed 0x%08X", (ULONG)st); free(m); return; }
+    LogInfo(L"FindModuleBases: %lu modules", m->NumberOfModules);
     for (ULONG i=0; i<m->NumberOfModules; i++) {
         PCHAR name = (PCHAR)(m->Modules[i].FullPathName + m->Modules[i].OffsetToFileName);
         if (_stricmp(name,"ntoskrnl.exe")==0||_stricmp(name,"ntkrnlmp.exe")==0||
             _stricmp(name,"ntkrnlpa.exe")==0||_stricmp(name,"ntkrpamp.exe")==0)
-            g_NtBase = (ULONG_PTR)m->Modules[i].ImageBase;
+            { g_NtBase = (ULONG_PTR)m->Modules[i].ImageBase;
+              LogInfo(L"FindModuleBases: ntoskrnl @ %p size=%lu", (void*)g_NtBase, m->Modules[i].ImageSize); }
         if (_stricmp(name,"CI.dll")==0||_stricmp(name,"ci.dll")==0)
-            { g_CiBase = (ULONG_PTR)m->Modules[i].ImageBase; g_CiSize = m->Modules[i].ImageSize; }
+            { g_CiBase = (ULONG_PTR)m->Modules[i].ImageBase; g_CiSize = m->Modules[i].ImageSize;
+              LogInfo(L"FindModuleBases: CI.dll @ %p size=%lu", (void*)g_CiBase, g_CiSize); }
+    }
+    if (!g_NtBase) {
+        LogFail(L"FindModuleBases: ntoskrnl NOT FOUND in %lu modules, dumping first 5:", m->NumberOfModules);
+        for (ULONG i=0; i<m->NumberOfModules && i<5; i++) {
+            PCHAR n = (PCHAR)(m->Modules[i].FullPathName + m->Modules[i].OffsetToFileName);
+            LogInfo(L"  [%lu] %S @ %p", i, n, m->Modules[i].ImageBase);
+        }
     }
     free(m);
 }
