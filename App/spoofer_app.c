@@ -1509,19 +1509,41 @@ static ULONG_PTR FindDTB(void)
     return 0;
 }
 
+static ULONG g_V2PDbg = 3; /* log first 3 V2P calls */
 static ULONG_PTR V2P(ULONG_PTR va)
 {
-    ULONG_PTR e;
-    if (!PhysRead(g_DTB+((va>>39)&0x1FF)*8, &e, 8)||!(e&1)) return 0;
+    ULONG_PTR e; BOOL dbg = (g_V2PDbg > 0);
+    ULONG pml4i = (ULONG)((va>>39)&0x1FF);
+    if (!PhysRead(g_DTB+(pml4i*8), &e, 8)||!(e&1)) {
+        if (dbg) { LogInfo(L"V2P FAIL PML4: VA=%llX DTB=%llX idx=%u readPA=%llX e=%llX",
+            (ULONG64)va, (ULONG64)g_DTB, pml4i, (ULONG64)(g_DTB+pml4i*8), (ULONG64)e); g_V2PDbg--; }
+        return 0; }
     ULONG_PTR pdpt = e & 0x000FFFFFFFFFF000ULL;
-    if (!PhysRead(pdpt+((va>>30)&0x1FF)*8, &e, 8)||!(e&1)) return 0;
-    if (e&0x80) return (e&0x000FFFFFC0000000ULL)+(va&0x3FFFFFFF);
+    ULONG pdpti = (ULONG)((va>>30)&0x1FF);
+    if (!PhysRead(pdpt+(pdpti*8), &e, 8)||!(e&1)) {
+        if (dbg) { LogInfo(L"V2P FAIL PDPT: VA=%llX pdpt=%llX idx=%u e=%llX",
+            (ULONG64)va, (ULONG64)pdpt, pdpti, (ULONG64)e); g_V2PDbg--; }
+        return 0; }
+    if (e&0x80) { if (dbg) { LogInfo(L"V2P 1G page VA=%llX", (ULONG64)va); g_V2PDbg--; }
+        return (e&0x000FFFFFC0000000ULL)+(va&0x3FFFFFFF); }
     ULONG_PTR pd = e & 0x000FFFFFFFFFF000ULL;
-    if (!PhysRead(pd+((va>>21)&0x1FF)*8, &e, 8)||!(e&1)) return 0;
-    if (e&0x80) return (e&0x000FFFFFFFE00000ULL)+(va&0x1FFFFF);
+    ULONG pdi = (ULONG)((va>>21)&0x1FF);
+    if (!PhysRead(pd+(pdi*8), &e, 8)||!(e&1)) {
+        if (dbg) { LogInfo(L"V2P FAIL PD: VA=%llX pd=%llX idx=%u e=%llX",
+            (ULONG64)va, (ULONG64)pd, pdi, (ULONG64)e); g_V2PDbg--; }
+        return 0; }
+    if (e&0x80) { if (dbg) { LogInfo(L"V2P 2M page VA=%llX PA=%llX", (ULONG64)va,
+        (ULONG64)((e&0x000FFFFFFFE00000ULL)+(va&0x1FFFFF))); g_V2PDbg--; }
+        return (e&0x000FFFFFFFE00000ULL)+(va&0x1FFFFF); }
     ULONG_PTR pt = e & 0x000FFFFFFFFFF000ULL;
-    if (!PhysRead(pt+((va>>12)&0x1FF)*8, &e, 8)||!(e&1)) return 0;
-    return (e&0x000FFFFFFFFFF000ULL)+(va&0xFFF);
+    ULONG pti = (ULONG)((va>>12)&0x1FF);
+    if (!PhysRead(pt+(pti*8), &e, 8)||!(e&1)) {
+        if (dbg) { LogInfo(L"V2P FAIL PT: VA=%llX pt=%llX idx=%u e=%llX",
+            (ULONG64)va, (ULONG64)pt, pti, (ULONG64)e); g_V2PDbg--; }
+        return 0; }
+    ULONG_PTR pa = (e&0x000FFFFFFFFFF000ULL)+(va&0xFFF);
+    if (dbg) { LogInfo(L"V2P OK: VA=%llX -> PA=%llX (4K)", (ULONG64)va, (ULONG64)pa); g_V2PDbg--; }
+    return pa;
 }
 
 static BOOL KRead(ULONG_PTR va, PVOID buf, ULONG sz)
