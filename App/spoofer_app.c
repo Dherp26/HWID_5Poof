@@ -1457,6 +1457,8 @@ static BOOL PhysWrite(ULONG_PTR pa, PVOID buf, ULONG sz)
 }
 
 static ULONG_PTR g_DTB = 0;
+static ULONG_PTR g_NtBase=0, g_CiBase=0;
+static ULONG g_CiSize=0;
 
 /* Quick V2P that takes an explicit DTB (doesn't use g_DTB) */
 static ULONG_PTR V2P_WithDTB(ULONG_PTR dtb, ULONG_PTR va)
@@ -1615,9 +1617,6 @@ static BOOL KWrite(ULONG_PTR va, PVOID buf, ULONG sz)
     }
     return TRUE;
 }
-
-static ULONG_PTR g_NtBase=0, g_CiBase=0;
-static ULONG g_CiSize=0;
 
 static void EnableDebugPrivilege(void)
 {
