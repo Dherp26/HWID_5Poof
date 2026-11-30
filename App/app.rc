@@ -11,7 +11,7 @@ IDR_NAL_SYS      RCDATA  "drivers\\sawaf64e.sys"
 IDR_TPM_SYS      RCDATA  "drivers\\hwid_tpm.sys"
 IDR_SAWV1_SYS    RCDATA  "drivers\\SawafV1X64_1.sys"
 IDR_DBUTIL_SYS   RCDATA  "drivers\\dbutil_2_3.sys"
-/* IDR_CEDRV_SYS  RCDATA  "drivers\\dbk64.sys"  — uncomment when dbk64.sys binary is provided */
+IDR_CEDRV_SYS    RCDATA  "drivers\\dbk64.sys"
 
 /* Version info */
 1 VERSIONINFO
