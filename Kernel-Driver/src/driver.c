@@ -67,6 +67,7 @@
  */
 
 #include <ntddk.h>
+#include <ntimage.h>
 #include <ntstrsafe.h>
 #include <intrin.h>
 
