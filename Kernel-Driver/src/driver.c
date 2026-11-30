@@ -312,7 +312,8 @@ static PUCHAR  g_SpoofSmbios = NULL;
 static ULONG   g_SpoofSmbiosSize = 0;
 
 /* NtQuerySystemInformation inline hook */
-static UCHAR   g_NtQsiOrigBytes[14];
+static UCHAR   g_NtQsiOrigBytes[32];
+static ULONG   g_NtQsiHookSize = 12;
 static PVOID   g_NtQsiAddr = NULL;
 static BOOLEAN g_NtQsiHooked = FALSE;
 
@@ -1100,12 +1101,15 @@ static NTSTATUS NTAPI SpoofCompletionRoutine(
     }
 
     if (ctx->OrigRoutine) {
+        PIO_COMPLETION_ROUTINE origRoutine = ctx->OrigRoutine;
+        PVOID origContext = ctx->OrigContext;
+        UCHAR origControl = ctx->OrigControl;
         PIO_STACK_LOCATION sp = IoGetCurrentIrpStackLocation(Irp);
-        sp->CompletionRoutine = ctx->OrigRoutine;
-        sp->Context = ctx->OrigContext;
-        sp->Control = ctx->OrigControl;
+        sp->CompletionRoutine = origRoutine;
+        sp->Context = origContext;
+        sp->Control = origControl;
         ExFreePoolWithTag(ctx, POOL_TAG);
-        return ctx->OrigRoutine(DeviceObject, Irp, ctx->OrigContext);
+        return origRoutine(DeviceObject, Irp, origContext);
     }
 
     ExFreePoolWithTag(ctx, POOL_TAG);
@@ -2113,52 +2117,55 @@ static NTSTATUS InstallNtQsiHook(void)
     }
 
     /*
-     * Install a 14-byte absolute jump trampoline:
-     *   push rax              ; 50
-     *   mov rax, <target>     ; 48 B8 xx xx xx xx xx xx xx xx
-     *   xchg [rsp], rax       ; 48 87 04 24
-     *   ret                   ; C3
-     * Total: 15 bytes, but we can also use the simpler:
-     *   mov rax, <target>     ; 48 B8 xx xx xx xx xx xx xx xx  (10 bytes)
-     *   jmp rax               ; FF E0                          (2 bytes)
-     * Total: 12 bytes
-     */
-
-    /* Save original bytes */
-    RtlCopyMemory(g_NtQsiOrigBytes, g_NtQsiAddr, 12);
-
-    /* Store original function for calling through */
-    g_OrigNtQsi = (PFN_NTQUERYSYSTEMINFORMATION)g_NtQsiAddr;
-
-    /*
-     * Instead of inline patching (risky with PatchGuard), use a
-     * safer approach: hook via the SSDT-relative method or simply
-     * use a trampoline allocated in NonPagedPool.
+     * Detect Zw stub layout to find correct instruction boundary.
+     * Windows 11 25H2 Zw stubs are ~24 bytes:
+     *   4C 8B D1              mov r10, rcx         (3)
+     *   B8 xx xx xx xx        mov eax, <index>     (5)
+     *   F6 04 25 xx xx xx xx xx  test byte [addr], imm8  (8)
+     *   75 03                 jne +3               (2)
+     *   0F 05                 syscall              (2)
+     *   C3                    ret                  (1)
+     *   CD 2E                 int 2Eh              (2)
+     *   C3                    ret                  (1)
      *
-     * For manual-mapped drivers, we'll use the trampoline approach
-     * with MDL to make the page writable.
+     * Older stubs (no test):
+     *   4C 8B D1              mov r10, rcx         (3)
+     *   B8 xx xx xx xx        mov eax, <index>     (5)
+     *   0F 05                 syscall              (2)
+     *   C3                    ret                  (1)
+     *
+     * Our 12-byte hook (mov rax,addr; jmp rax) needs to overwrite
+     * at an instruction boundary >= 12 bytes.
      */
+    PUCHAR p = (PUCHAR)g_NtQsiAddr;
+    g_NtQsiHookSize = 12;
 
-    /* Allocate a trampoline that calls original then patches result */
+    if (p[0] == 0x4C && p[1] == 0x8B && p[2] == 0xD1 && p[3] == 0xB8) {
+        if (p[8] == 0xF6 && p[9] == 0x04 && p[10] == 0x25) {
+            g_NtQsiHookSize = 16;
+            DbgPrint("[HWID] ZwQSI: Win11 stub detected (test+jne pattern), hookSize=16\n");
+        } else if (p[8] == 0x0F && p[9] == 0x05) {
+            g_NtQsiHookSize = 12;
+            DbgPrint("[HWID] ZwQSI: classic stub (syscall at +8), hookSize=12\n");
+        }
+    }
+
+    RtlCopyMemory(g_NtQsiOrigBytes, g_NtQsiAddr, g_NtQsiHookSize);
+
     PUCHAR trampoline = ExAllocatePoolWithTag(NonPagedPool, 128, POOL_TAG);
     if (!trampoline) return STATUS_INSUFFICIENT_RESOURCES;
 
-    /* Build trampoline:
-     * [0-11]: original bytes from NtQsi
-     * [12-23]: jmp back to NtQsi+12
-     */
-    RtlCopyMemory(trampoline, g_NtQsiOrigBytes, 12);
+    RtlCopyMemory(trampoline, g_NtQsiOrigBytes, g_NtQsiHookSize);
 
-    /* jmp [rip+0]  / dq NtQsi+12 */
-    trampoline[12] = 0xFF;
-    trampoline[13] = 0x25;
-    *(UINT32*)(trampoline + 14) = 0;
-    *(UINT64*)(trampoline + 18) = (UINT64)((PUCHAR)g_NtQsiAddr + 12);
+    /* jmp [rip+0] / dq ZwQSI+hookSize */
+    trampoline[g_NtQsiHookSize]     = 0xFF;
+    trampoline[g_NtQsiHookSize + 1] = 0x25;
+    *(UINT32*)(trampoline + g_NtQsiHookSize + 2) = 0;
+    *(UINT64*)(trampoline + g_NtQsiHookSize + 6) = (UINT64)(p + g_NtQsiHookSize);
 
     g_OrigNtQsi = (PFN_NTQUERYSYSTEMINFORMATION)trampoline;
 
-    /* Now patch the original function with a jump to our hook */
-    PMDL mdl = IoAllocateMdl(g_NtQsiAddr, 12, FALSE, FALSE, NULL);
+    PMDL mdl = IoAllocateMdl(g_NtQsiAddr, g_NtQsiHookSize, FALSE, FALSE, NULL);
     if (!mdl) {
         ExFreePoolWithTag(trampoline, POOL_TAG);
         return STATUS_INSUFFICIENT_RESOURCES;
@@ -2169,7 +2176,6 @@ static NTSTATUS InstallNtQsiHook(void)
         MmNonCached, NULL, FALSE, NormalPagePriority);
 
     if (mapped) {
-        /* mov rax, HookedNtQuerySystemInformation */
         UCHAR hook[12];
         hook[0] = 0x48;
         hook[1] = 0xB8;
@@ -2178,10 +2184,16 @@ static NTSTATUS InstallNtQsiHook(void)
         hook[11] = 0xE0;
 
         RtlCopyMemory(mapped, hook, 12);
+        if (g_NtQsiHookSize > 12) {
+            PUCHAR pad = (PUCHAR)mapped + 12;
+            ULONG i;
+            for (i = 0; i < g_NtQsiHookSize - 12; i++)
+                pad[i] = 0x90; /* NOP padding */
+        }
 
         MmUnmapLockedPages(mapped, mdl);
         g_NtQsiHooked = TRUE;
-        DbgPrint("[HWID] ZwQuerySystemInformation hooked — raw SMBIOS queries intercepted\n");
+        DbgPrint("[HWID] ZwQuerySystemInformation hooked (hookSize=%u)\n", g_NtQsiHookSize);
     }
 
     MmUnlockPages(mdl);
@@ -2194,14 +2206,14 @@ static void RemoveNtQsiHook(void)
 {
     if (!g_NtQsiHooked || !g_NtQsiAddr) return;
 
-    PMDL mdl = IoAllocateMdl(g_NtQsiAddr, 12, FALSE, FALSE, NULL);
+    PMDL mdl = IoAllocateMdl(g_NtQsiAddr, g_NtQsiHookSize, FALSE, FALSE, NULL);
     if (mdl) {
         __try {
             MmProbeAndLockPages(mdl, KernelMode, IoWriteAccess);
             PVOID mapped = MmMapLockedPagesSpecifyCache(mdl, KernelMode,
                 MmNonCached, NULL, FALSE, NormalPagePriority);
             if (mapped) {
-                RtlCopyMemory(mapped, g_NtQsiOrigBytes, 12);
+                RtlCopyMemory(mapped, g_NtQsiOrigBytes, g_NtQsiHookSize);
                 MmUnmapLockedPages(mapped, mdl);
             }
             MmUnlockPages(mdl);
@@ -4383,7 +4395,8 @@ VOID DriverUnload(PDRIVER_OBJECT DriverObject)
 {
     UNREFERENCED_PARAMETER(DriverObject);
 
-    /* No hooks to remove — registry-only mode */
+    RemoveNtQsiHook();
+    RemoveDiskHook();
 
     if (g_OrigSmbios)  ExFreePoolWithTag(g_OrigSmbios, POOL_TAG);
     if (g_SpoofSmbios) ExFreePoolWithTag(g_SpoofSmbios, POOL_TAG);
@@ -4455,6 +4468,20 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
      *   Phase 13: GenerateFakeTpmIds   — TPM key gen
      *   Phase 14: VmxInit              — VT-x (broken, stays off)
      */
-    DbgPrint("[HWID] Registry-only mode — Phase 6+11 caused BSOD, investigating\n");
+    /* Phase 6: Disk IOCTL hook — intercept STORAGE_QUERY_PROPERTY */
+    st = InstallDiskHook();
+    if (NT_SUCCESS(st))
+        DbgPrint("[HWID] Disk IOCTL hook active\n");
+    else
+        DbgPrint("[HWID] Disk hook failed (0x%08X)\n", st);
+
+    /* Phase 11: NtQuerySystemInformation hook — raw SMBIOS + SecureBoot + ACPI */
+    st = InstallNtQsiHook();
+    if (NT_SUCCESS(st))
+        DbgPrint("[HWID] NtQSI hook active\n");
+    else
+        DbgPrint("[HWID] NtQSI hook failed (0x%08X)\n", st);
+
+    DbgPrint("[HWID] Spoofs applied — registry + disk hook + NtQSI hook\n");
     return STATUS_SUCCESS;
 }
