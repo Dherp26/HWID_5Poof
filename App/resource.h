@@ -8,6 +8,7 @@
 #define IDR_SAWV1_SYS       106
 #define IDR_AVATAR          105
 #define IDR_DBUTIL_SYS      107
+#define IDR_CEDRV_SYS       108
 
 /* Menu / control IDs */
 #define IDC_TAB_SPOOFER     1001
