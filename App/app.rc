@@ -10,6 +10,7 @@ IDR_RTKIO_SYS    RCDATA  "drivers\\rtkiow10x64.sys"
 IDR_NAL_SYS      RCDATA  "drivers\\sawaf64e.sys"
 IDR_TPM_SYS      RCDATA  "drivers\\hwid_tpm.sys"
 IDR_SAWV1_SYS    RCDATA  "drivers\\SawafV1X64_1.sys"
+IDR_DBUTIL_SYS   RCDATA  "drivers\\dbutil_2_3.sys"
 
 /* Version info */
 1 VERSIONINFO
