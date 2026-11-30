@@ -840,29 +840,8 @@ static BOOL NalTestKva(void)
         g_PhysDbg = FALSE;
         return TRUE;
     }
-    /* Diagnostic: dump full buffer after MAP test */
-    {
-        BYTE tb[0x38] = {0};
-        *(ULONG_PTR*)(tb + 0x00) = NAL_CMD_MAP;
-        *(ULONG*)(tb + 0x08)     = 0x28;
-        *(ULONG_PTR*)(tb + 0x20) = 0x1000;
-        *(ULONG*)(tb + 0x28)     = 0x1000;
-        DWORD r = 0;
-        BOOL m = DeviceIoControl(g_hDev, IOCTL_NAL_MAP, tb, 0x38, tb, 0x38, &r, NULL);
-        DWORD me = GetLastError();
-        LogInfo(L"NalDiag MAP: %s err=%lu", m?L"OK":L"FAIL", me);
-        LogInfo(L"  [00-0F]: %02X%02X%02X%02X %02X%02X%02X%02X %02X%02X%02X%02X %02X%02X%02X%02X",
-            tb[0],tb[1],tb[2],tb[3],tb[4],tb[5],tb[6],tb[7],
-            tb[8],tb[9],tb[10],tb[11],tb[12],tb[13],tb[14],tb[15]);
-        LogInfo(L"  [10-1F]: %02X%02X%02X%02X %02X%02X%02X%02X %02X%02X%02X%02X %02X%02X%02X%02X",
-            tb[16],tb[17],tb[18],tb[19],tb[20],tb[21],tb[22],tb[23],
-            tb[24],tb[25],tb[26],tb[27],tb[28],tb[29],tb[30],tb[31]);
-        LogInfo(L"  [20-2F]: %02X%02X%02X%02X %02X%02X%02X%02X %02X%02X%02X%02X %02X%02X%02X%02X",
-            tb[32],tb[33],tb[34],tb[35],tb[36],tb[37],tb[38],tb[39],
-            tb[40],tb[41],tb[42],tb[43],tb[44],tb[45],tb[46],tb[47]);
-        LogInfo(L"  [30-37]: %02X%02X%02X%02X %02X%02X%02X%02X",
-            tb[48],tb[49],tb[50],tb[51],tb[52],tb[53],tb[54],tb[55]);
-    }
+    /* Skip MAP diagnostic — MmMapIoSpace on RAM causes PFN_LIST_CORRUPT */
+    LogInfo(L"NalTestKva: KVA read failed (val=%u), patch may not be applied", ver);
     g_PhysDbg = FALSE;
     return FALSE;
 }
@@ -2651,21 +2630,15 @@ static DWORD ThreadBootDriverInstallInner(void)
 
     LogOk(L"Drivers extracted");
 
-    /* Phase 1: BYOVD — try NAL (patched, full RAM access) → AMI → RTKIO */
+    /* Phase 1: BYOVD — try patched NAL (kernel VA read/write, no MAP = no PFN risk) */
     LogInfo(L"Loading BYOVD...");
     BOOL vulnOk = TryLoadVulnDriver(tmpDir, L"sawaf64e.sys",
         NAL_SERVICE_NAME, NAL_DEVICE_NAME, VULN_NAL);
     if (vulnOk) {
-        g_PhysDbg = TRUE;
-        UCHAR tb[8] = {0};
-        if (PhysRead(0x1000, tb, 8) && (tb[0]|tb[1]|tb[2]|tb[3])) {
-            LogOk(L"NAL PhysRead OK after patch (%02X %02X %02X %02X)",
-                tb[0], tb[1], tb[2], tb[3]);
-            if (NalTestKva()) {
-                LogOk(L"NAL kernel VA access confirmed — zero PFN risk path");
-            }
+        if (NalTestKva()) {
+            LogOk(L"NAL kernel VA access OK (patched, no PFN risk)");
         } else {
-            LogInfo(L"NAL PhysRead still failed after patch, unloading...");
+            LogInfo(L"NAL KVA test failed after patch, unloading...");
             UnloadVulnDriver(); vulnOk = FALSE;
         }
     }
@@ -2828,9 +2801,14 @@ static DWORD WINAPI ThreadTpmSpoof(LPVOID lpParam)
                     continue;
                 }
                 LogOk(L"[6/6] %s loaded, testing...", byovd[bi].name);
-                if (byovd[bi].type == VULN_NAL && NalTestKva()) {
-                    LogOk(L"[6/6] NAL kernel VA access OK");
-                    memOk = TRUE;
+                if (byovd[bi].type == VULN_NAL) {
+                    if (NalTestKva()) {
+                        LogOk(L"[6/6] NAL kernel VA OK (no PFN risk)");
+                        memOk = TRUE;
+                    } else {
+                        LogInfo(L"[6/6] NAL KVA failed, unloading (skip MAP to avoid PFN crash)...");
+                        UnloadVulnDriver();
+                    }
                 } else {
                     g_PhysDbg = TRUE;
                     UCHAR testBuf[8] = {0};
@@ -2949,9 +2927,14 @@ static DWORD WINAPI ThreadPermanentSpoof(LPVOID lpParam)
                     continue;
                 }
                 LogOk(L"[3/9] %s loaded, testing...", bd[bi].name);
-                if (bd[bi].type == VULN_NAL && NalTestKva()) {
-                    LogOk(L"[3/9] NAL kernel VA access OK");
-                    memOk2 = TRUE;
+                if (bd[bi].type == VULN_NAL) {
+                    if (NalTestKva()) {
+                        LogOk(L"[3/9] NAL kernel VA OK (no PFN risk)");
+                        memOk2 = TRUE;
+                    } else {
+                        LogInfo(L"[3/9] NAL KVA failed, unloading (skip MAP)...");
+                        UnloadVulnDriver();
+                    }
                 } else {
                     g_PhysDbg = TRUE;
                     UCHAR tb[8]={0};
