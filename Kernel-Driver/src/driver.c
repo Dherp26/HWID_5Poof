@@ -316,6 +316,7 @@ static UCHAR   g_NtQsiOrigBytes[32];
 static ULONG   g_NtQsiHookSize = 12;
 static PVOID   g_NtQsiAddr = NULL;
 static BOOLEAN g_NtQsiHooked = FALSE;
+static ULONG   g_PreviousModeOffset = 0;
 
 /* PCR7 fake digest: SHA-256 of SecureBoot=1 event chain */
 static const UINT8 g_FakePcr7Digest[32] = {
@@ -1954,14 +1955,46 @@ typedef NTSTATUS (NTAPI *PFN_NTQUERYSYSTEMINFORMATION)(
 
 static PFN_NTQUERYSYSTEMINFORMATION g_OrigNtQsi = NULL;
 
+static ULONG FindPreviousModeOffset(void)
+{
+    PETHREAD thread = PsGetCurrentThread();
+    KPROCESSOR_MODE mode = ExGetPreviousMode();
+    PUCHAR p = (PUCHAR)thread;
+    ULONG i;
+    for (i = 0x200; i < 0x280; i++) {
+        if (p[i] == mode) {
+            UCHAR saved = p[i];
+            p[i] = (mode == KernelMode) ? UserMode : KernelMode;
+            if (ExGetPreviousMode() != mode) {
+                p[i] = saved;
+                DbgPrint("[HWID] PreviousMode offset = 0x%X\n", i);
+                return i;
+            }
+            p[i] = saved;
+        }
+    }
+    DbgPrint("[HWID] WARN: PreviousMode offset not found, hook may crash on user-thread calls\n");
+    return 0;
+}
+
 static NTSTATUS NTAPI HookedNtQuerySystemInformation(
     ULONG SystemInformationClass,
     PVOID SystemInformation,
     ULONG SystemInformationLength,
     PULONG ReturnLength)
 {
+    PUCHAR thread = (PUCHAR)PsGetCurrentThread();
+    UCHAR savedMode = 0;
+    if (g_PreviousModeOffset) {
+        savedMode = thread[g_PreviousModeOffset];
+        thread[g_PreviousModeOffset] = KernelMode;
+    }
+
     NTSTATUS st = g_OrigNtQsi(SystemInformationClass, SystemInformation,
         SystemInformationLength, ReturnLength);
+
+    if (g_PreviousModeOffset)
+        thread[g_PreviousModeOffset] = savedMode;
 
     /* Class 1: SystemProcessorInformation — spoof CPUID signature */
     if (NT_SUCCESS(st) &&
@@ -2159,11 +2192,9 @@ static NTSTATUS InstallNtQsiHook(void)
     RtlCopyMemory(g_NtQsiOrigBytes, g_NtQsiAddr, g_NtQsiHookSize);
 
     /*
-     * Instead of a pool-allocated trampoline (NonPagedPool may NOT be
-     * executable when HVCI / VBS is active), call the Nt export directly.
-     * NtQuerySystemInformation is exported by ntoskrnl and lives in
-     * already-executable code pages.  Callers of ZwQSI are always
-     * kernel-mode threads, so PreviousMode is already KernelMode.
+     * Call the Nt export directly instead of a pool trampoline.
+     * We set PreviousMode=KernelMode in the hook to emulate the
+     * syscall transition that the Zw stub normally performs.
      */
     UNICODE_STRING ntName = RTL_CONSTANT_STRING(L"NtQuerySystemInformation");
     g_OrigNtQsi = (PFN_NTQUERYSYSTEMINFORMATION)MmGetSystemRoutineAddress(&ntName);
@@ -2171,8 +2202,11 @@ static NTSTATUS InstallNtQsiHook(void)
         DbgPrint("[HWID] Cannot find NtQuerySystemInformation export\n");
         return STATUS_NOT_FOUND;
     }
-    DbgPrint("[HWID] NtQuerySystemInformation @ %p (direct call, no trampoline)\n",
-             g_OrigNtQsi);
+
+    g_PreviousModeOffset = FindPreviousModeOffset();
+
+    DbgPrint("[HWID] NtQuerySystemInformation @ %p (direct call, PrevMode offset=0x%X)\n",
+             g_OrigNtQsi, g_PreviousModeOffset);
 
     PMDL mdl = IoAllocateMdl(g_NtQsiAddr, g_NtQsiHookSize, FALSE, FALSE, NULL);
     if (!mdl) return STATUS_INSUFFICIENT_RESOURCES;
@@ -4477,9 +4511,12 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
      *   Phase 13: GenerateFakeTpmIds   — TPM key gen
      *   Phase 14: VmxInit              — VT-x (broken, stays off)
      */
-    /* Phase 6: Disk IOCTL hook — DISABLED to isolate BSOD source */
-    /* st = InstallDiskHook(); */
-    DbgPrint("[HWID] Phase 6 (disk hook) DISABLED — isolating BSOD\n");
+    /* Phase 6: Disk IOCTL hook — intercept STORAGE_QUERY_PROPERTY */
+    st = InstallDiskHook();
+    if (NT_SUCCESS(st))
+        DbgPrint("[HWID] Disk IOCTL hook active\n");
+    else
+        DbgPrint("[HWID] Disk hook failed (0x%08X)\n", st);
 
     /* Phase 11: NtQuerySystemInformation hook — raw SMBIOS + SecureBoot + ACPI */
     st = InstallNtQsiHook();
