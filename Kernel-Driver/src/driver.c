@@ -4383,7 +4383,7 @@ VOID DriverUnload(PDRIVER_OBJECT DriverObject)
 {
     UNREFERENCED_PARAMETER(DriverObject);
 
-    if (g_VmxEnabled) VmxDevirtualizeAllCpus();
+    /* VT-x disabled — no devirtualize needed */
 
     RemoveNtQsiHook();
     RemoveNdisHook();
@@ -4494,13 +4494,15 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     GenerateFakeTpmIds();
     DbgPrint("[HWID] TPM EK/SRK/AIK keys + firmware IDs generated\n");
 
-    /* Phase 14: VT-x hypervisor for CPUID interception */
-    st = VmxInit();
-    if (NT_SUCCESS(st))
-        DbgPrint("[HWID] VT-x CPUID interception active\n");
-    else
-        DbgPrint("[HWID] VT-x not available (0x%08X) — registry spoof only\n", st);
+    /*
+     * Phase 14: VT-x hypervisor for CPUID interception — DISABLED
+     * The VMX code lacks a proper assembly trampoline for VMLAUNCH and
+     * VM-exit register save/restore, causing SYSTEM_THREAD_EXCEPTION
+     * (ACCESS_VIOLATION in ntoskrnl) on boot.  CPUID spoofing via
+     * registry + NtQSI class 1 hook is sufficient for Vanguard.
+     */
+    DbgPrint("[HWID] VT-x CPUID interception skipped (registry+NtQSI spoof active)\n");
 
-    DbgPrint("[HWID] All spoofs applied — v9 full coverage (14 phases)\n");
+    DbgPrint("[HWID] All spoofs applied — v9 (13 phases, VT-x disabled)\n");
     return STATUS_SUCCESS;
 }
