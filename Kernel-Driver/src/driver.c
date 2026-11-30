@@ -141,6 +141,7 @@ NTSYSAPI NTSTATUS NTAPI ZwQueryDirectoryFile(
 #define SystemProcessorInformation         1
 #define SystemFirmwareTableInformation     76
 #define SystemSecureBootInformation        145
+#define SystemCodeIntegrityInformation     103
 #define SystemSecureBootPolicyInformation  184
 
 extern POBJECT_TYPE *IoDriverObjectType;
@@ -212,6 +213,17 @@ typedef struct _HWID_FW_TABLE_INFO {
     ULONG TableBufferLength;
     UCHAR TableBuffer[1];
 } HWID_FW_TABLE_INFO, *PHWID_FW_TABLE_INFO;
+
+/* CodeIntegrity info returned by NtQuerySystemInformation class 103 */
+typedef struct _SYSTEM_CODEINTEGRITY_INFORMATION {
+    ULONG Length;
+    ULONG CodeIntegrityOptions;
+} SYSTEM_CODEINTEGRITY_INFORMATION, *PSYSTEM_CODEINTEGRITY_INFORMATION;
+
+#define CODEINTEGRITY_OPTION_ENABLED       0x01
+#define CODEINTEGRITY_OPTION_TESTSIGN      0x02
+#define CODEINTEGRITY_OPTION_DEBUGMODE     0x80
+#define CODEINTEGRITY_OPTION_FLIGHTING     0x100
 
 /* SecureBoot info returned by NtQuerySystemInformation class 145 */
 typedef struct _HWID_SECUREBOOT_INFO {
@@ -1782,6 +1794,114 @@ static void PatchSeSecureBootEnabled(void)
 }
 
 /* ================================================================
+ *  Patch ci!g_CiOptions — clear TESTSIGN bit in kernel memory
+ *
+ *  When loaded via test signing, CI sets CODEINTEGRITY_OPTION_TESTSIGN
+ *  in g_CiOptions. Anti-cheats read this directly from kernel memory.
+ *  We find g_CiOptions the same way the usermode app does: load ci.dll,
+ *  find CiInitialize, scan for RIP-relative writes to .data globals.
+ * ================================================================ */
+
+static PULONG g_CiOptionsPtr = NULL;
+static ULONG  g_CiOptionsOrigVal = 0;
+
+static void PatchCiOptions(void)
+{
+    ULONG size = 0;
+    NTSTATUS st = ZwQuerySystemInformation(SystemModuleInformation, NULL, 0, &size);
+    if (size == 0) return;
+
+    RTL_MODULE_LIST *mods = ExAllocatePoolWithTag(NonPagedPool, size, POOL_TAG);
+    if (!mods) return;
+    st = ZwQuerySystemInformation(SystemModuleInformation, mods, size, &size);
+    if (!NT_SUCCESS(st)) { ExFreePoolWithTag(mods, POOL_TAG); return; }
+
+    PVOID ciBase = NULL;
+    ULONG ciSize = 0;
+    ULONG i;
+    for (i = 0; i < mods->NumberOfModules; i++) {
+        PCHAR name = (PCHAR)(mods->Modules[i].FullPathName +
+                             mods->Modules[i].OffsetToFileName);
+        if (_stricmp(name, "CI.dll") == 0 || _stricmp(name, "ci.dll") == 0) {
+            ciBase = mods->Modules[i].ImageBase;
+            ciSize = mods->Modules[i].ImageSize;
+            break;
+        }
+    }
+    ExFreePoolWithTag(mods, POOL_TAG);
+    if (!ciBase || ciSize < 0x1000) {
+        DbgPrint("[HWID] PatchCiOptions: ci.dll not found in module list\n");
+        return;
+    }
+    DbgPrint("[HWID] PatchCiOptions: ci.dll base=%p size=0x%X\n", ciBase, ciSize);
+
+    UNICODE_STRING ciInitName = RTL_CONSTANT_STRING(L"CiInitialize");
+    PUCHAR ciInit = (PUCHAR)MmGetSystemRoutineAddress(&ciInitName);
+    if (!ciInit) {
+        DbgPrint("[HWID] PatchCiOptions: CiInitialize not exported\n");
+        return;
+    }
+
+    PULONG bestCandidate = NULL;
+    for (ULONG off = 0; off < 0x1000; off++) {
+        PUCHAR p = ciInit + off;
+        INT32 disp = 0;
+        int dispOff = 0, nextLen = 0;
+
+        __try {
+            if ((p[0]==0x89 && p[1]==0x0D) || (p[0]==0x89 && p[1]==0x05))
+                { dispOff = 2; nextLen = 6; }
+            else if (p[0]==0x44 && ((p[1]==0x89 && p[2]==0x05) || (p[1]==0x89 && p[2]==0x0D)))
+                { dispOff = 3; nextLen = 7; }
+            else if (p[0]==0xC7 && p[1]==0x05)
+                { dispOff = 2; nextLen = 10; }
+            else continue;
+
+            disp = *(INT32*)(p + dispOff);
+            PUCHAR target = p + nextLen + disp;
+            if (target >= (PUCHAR)ciBase && target < (PUCHAR)ciBase + ciSize) {
+                ULONG val = *(PULONG)target;
+                if (val & CODEINTEGRITY_OPTION_TESTSIGN) {
+                    bestCandidate = (PULONG)target;
+                    g_CiOptionsOrigVal = val;
+                    DbgPrint("[HWID] PatchCiOptions: g_CiOptions at %p val=0x%X\n",
+                        target, val);
+                    break;
+                }
+            }
+        } __except(EXCEPTION_EXECUTE_HANDLER) { continue; }
+    }
+
+    if (!bestCandidate) {
+        DbgPrint("[HWID] PatchCiOptions: g_CiOptions not found or TESTSIGN not set\n");
+        return;
+    }
+
+    __try {
+        PMDL mdl = IoAllocateMdl(bestCandidate, sizeof(ULONG), FALSE, FALSE, NULL);
+        if (mdl) {
+            MmProbeAndLockPages(mdl, KernelMode, IoWriteAccess);
+            PVOID mapped = MmMapLockedPagesSpecifyCache(mdl,
+                KernelMode, MmNonCached, NULL, FALSE, NormalPagePriority);
+            if (mapped) {
+                ULONG newVal = g_CiOptionsOrigVal & ~CODEINTEGRITY_OPTION_TESTSIGN;
+                newVal &= ~CODEINTEGRITY_OPTION_DEBUGMODE;
+                newVal |= CODEINTEGRITY_OPTION_ENABLED;
+                *(PULONG)mapped = newVal;
+                g_CiOptionsPtr = bestCandidate;
+                MmUnmapLockedPages(mapped, mdl);
+                DbgPrint("[HWID] PatchCiOptions: 0x%X -> 0x%X (testsign cleared)\n",
+                    g_CiOptionsOrigVal, newVal);
+            }
+            MmUnlockPages(mdl);
+            IoFreeMdl(mdl);
+        }
+    } __except(EXCEPTION_EXECUTE_HANDLER) {
+        DbgPrint("[HWID] PatchCiOptions: exception during patch\n");
+    }
+}
+
+/* ================================================================
  *  NtQuerySystemInformation Hook — intercept raw SMBIOS queries
  *
  *  Anti-cheats bypass the registry and call NtQuerySystemInformation
@@ -1896,6 +2016,24 @@ static NTSTATUS NTAPI HookedNtQuerySystemInformation(
         } __except(EXCEPTION_EXECUTE_HANDLER) {
             /* ignore */
         }
+    }
+
+    /* Class 103: SystemCodeIntegrityInformation — hide test signing */
+    if (NT_SUCCESS(st) &&
+        SystemInformationClass == SystemCodeIntegrityInformation &&
+        SystemInformation &&
+        SystemInformationLength >= sizeof(SYSTEM_CODEINTEGRITY_INFORMATION)) {
+        __try {
+            PSYSTEM_CODEINTEGRITY_INFORMATION ci =
+                (PSYSTEM_CODEINTEGRITY_INFORMATION)SystemInformation;
+            ULONG orig = ci->CodeIntegrityOptions;
+            ci->CodeIntegrityOptions &= ~CODEINTEGRITY_OPTION_TESTSIGN;
+            ci->CodeIntegrityOptions &= ~CODEINTEGRITY_OPTION_DEBUGMODE;
+            ci->CodeIntegrityOptions |= CODEINTEGRITY_OPTION_ENABLED;
+            if (orig != ci->CodeIntegrityOptions)
+                DbgPrint("[HWID] NtQSI class 103 — CI options 0x%X -> 0x%X (testsign hidden)\n",
+                    orig, ci->CodeIntegrityOptions);
+        } __except(EXCEPTION_EXECUTE_HANDLER) {}
     }
 
     /* Class 145: SystemSecureBootInformation — force SecureBoot=TRUE */
@@ -4311,6 +4449,9 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
         DbgPrint("[HWID] Kernel SecureBoot patched to TRUE\n");
     else
         DbgPrint("[HWID] SeSecureBootEnabled already TRUE or not found\n");
+
+    /* Phase 10b: Patch ci!g_CiOptions — clear TESTSIGN bit */
+    PatchCiOptions();
 
     /* Phase 11: NtQuerySystemInformation hook for SMBIOS + SecureBoot + ACPI */
     st = InstallNtQsiHook();

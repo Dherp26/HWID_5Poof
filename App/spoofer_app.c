@@ -761,33 +761,72 @@ static DWORD g_AmiWorkingIoctl = 0;
 static BOOL  g_NalKvaSupport = FALSE;
 static BOOL  g_PhysDbg = TRUE;
 
-/* Patch sawaf64e.sys validate_range to always return TRUE (allow RAM access).
-   validate_range at file offset 0x4C10 rejects physical addresses in RAM range.
-   Patch: mov eax, 1; ret (B8 01 00 00 00 C3) — 6 bytes. */
-static BOOL PatchNalValidateRange(LPCWSTR sysPath)
+/* Enable test signing via bcdedit — allows loading unsigned boot drivers.
+   The boot driver itself hides test signing from anti-cheat (NtQSI class 103
+   filter + ci!g_CiOptions patch). Requires reboot to take effect. */
+static BOOL EnableTestSigning(void)
 {
-    HANDLE hFile = CreateFileW(sysPath, GENERIC_READ|GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
-    if (hFile == INVALID_HANDLE_VALUE) { LogFail(L"NAL patch: open failed %lu", GetLastError()); return FALSE; }
-    DWORD fsz = GetFileSize(hFile, NULL);
-    if (fsz < 0x4C16) { CloseHandle(hFile); LogFail(L"NAL patch: file too small"); return FALSE; }
-    BYTE verify[6];
-    DWORD rd;
-    SetFilePointer(hFile, 0x4C10, NULL, FILE_BEGIN);
-    ReadFile(hFile, verify, 6, &rd, NULL);
-    if (verify[0] == 0xB8 && verify[5] == 0xC3) {
-        CloseHandle(hFile); LogInfo(L"NAL patch: already patched"); return TRUE;
-    }
-    if (verify[0] != 0x8B || verify[1] != 0xC2) {
-        CloseHandle(hFile);
-        LogFail(L"NAL patch: unexpected bytes at 0x4C10: %02X%02X (expected 8BC2)", verify[0], verify[1]);
+    STARTUPINFOW si = {sizeof(si)};
+    PROCESS_INFORMATION pi;
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+
+    WCHAR cmd1[] = L"bcdedit /set testsigning on";
+    if (!CreateProcessW(NULL, cmd1, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+        LogFail(L"bcdedit testsigning failed (err=%lu)", GetLastError());
         return FALSE;
     }
-    BYTE patch[6] = { 0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3 };
-    DWORD wr;
-    SetFilePointer(hFile, 0x4C10, NULL, FILE_BEGIN);
-    WriteFile(hFile, patch, 6, &wr, NULL);
-    CloseHandle(hFile);
-    LogOk(L"NAL patch: validate_range patched (RAM access enabled)");
+    WaitForSingleObject(pi.hProcess, 5000);
+    DWORD exitCode = 1;
+    GetExitCodeProcess(pi.hProcess, &exitCode);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    if (exitCode != 0) {
+        LogFail(L"bcdedit testsigning exit=%lu (Secure Boot mungkin ON — matikan dulu di BIOS)", exitCode);
+        return FALSE;
+    }
+    LogOk(L"Test signing enabled (bcdedit)");
+
+    WCHAR cmd2[] = L"bcdedit /set nointegritychecks on";
+    if (CreateProcessW(NULL, cmd2, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+        WaitForSingleObject(pi.hProcess, 5000);
+        CloseHandle(pi.hProcess);
+        CloseHandle(pi.hThread);
+    }
+    return TRUE;
+}
+
+/* Install boot driver: copy to System32\drivers, register as boot-start.
+   No BYOVD/DSE bypass needed — test signing allows unsigned drivers. */
+static BOOL InstallBootDriverSimple(LPCWSTR srcPath, LPCWSTR serviceName, LPCWSTR destFilename)
+{
+    WCHAR sysDir[MAX_PATH];
+    GetSystemDirectoryW(sysDir, MAX_PATH);
+    WCHAR sysDrvPath[MAX_PATH];
+    swprintf_s(sysDrvPath, MAX_PATH, L"%s\\drivers\\%s", sysDir, destFilename);
+
+    if (!CopyFileW(srcPath, sysDrvPath, FALSE)) {
+        LogFail(L"Copy driver ke System32 gagal (err=%lu)", GetLastError());
+        return FALSE;
+    }
+    if (!SvcCreateBootDriver(sysDrvPath, serviceName)) {
+        LogFail(L"Boot driver registration gagal (err=%lu)", GetLastError());
+        return FALSE;
+    }
+    LogOk(L"Boot driver registered: %s (boot-start, System Bus Extender)", serviceName);
+
+    SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CREATE_SERVICE);
+    if (scm) {
+        SC_HANDLE svc = OpenServiceW(scm, serviceName, SERVICE_ALL_ACCESS);
+        if (svc) {
+            if (StartServiceW(svc, 0, NULL))
+                LogOk(L"Driver %s started (test signing aktif)", serviceName);
+            else
+                LogInfo(L"Driver %s start deferred — restart PC untuk aktivasi", serviceName);
+            CloseServiceHandle(svc);
+        }
+        CloseServiceHandle(scm);
+    }
     return TRUE;
 }
 
@@ -2608,94 +2647,30 @@ static DWORD ThreadBootDriverInstallInner(void)
     WCHAR tmpDir[MAX_PATH];
     GetTempDriverDir(tmpDir, MAX_PATH);
 
-    WCHAR spooferPath[MAX_PATH], rtkioPath[MAX_PATH];
+    WCHAR spooferPath[MAX_PATH];
     swprintf_s(spooferPath, MAX_PATH, L"%shwid_spoofer.sys", tmpDir);
-    swprintf_s(rtkioPath, MAX_PATH, L"%srtkiow10x64.sys", tmpDir);
 
-    LogInfo(L"Extracting drivers from exe...");
+    LogInfo(L"Extracting driver...");
     if (!ExtractResource(IDR_SPOOFER_SYS, spooferPath)) {
         LogFail(L"hwid_spoofer.sys extraction failed (not embedded?)");
         return 1;
     }
-    ExtractResource(IDR_RTKIO_SYS, rtkioPath);
 
-    WCHAR nalPath[MAX_PATH];
-    swprintf_s(nalPath, MAX_PATH, L"%ssawaf64e.sys", tmpDir);
-    ExtractResource(IDR_NAL_SYS, nalPath);
-    PatchNalValidateRange(nalPath);
-
-    WCHAR amiPath[MAX_PATH];
-    swprintf_s(amiPath, MAX_PATH, L"%sSawafV1X64_1.sys", tmpDir);
-    ExtractResource(IDR_SAWV1_SYS, amiPath);
-
-    LogOk(L"Drivers extracted");
-
-    /* Phase 1: BYOVD — try patched NAL (kernel VA read/write, no MAP = no PFN risk) */
-    LogInfo(L"Loading BYOVD...");
-    BOOL vulnOk = TryLoadVulnDriver(tmpDir, L"sawaf64e.sys",
-        NAL_SERVICE_NAME, NAL_DEVICE_NAME, VULN_NAL);
-    if (vulnOk) {
-        if (NalTestKva()) {
-            LogOk(L"NAL kernel VA access OK (patched, no PFN risk)");
-        } else {
-            LogInfo(L"NAL KVA test failed after patch, unloading...");
-            UnloadVulnDriver(); vulnOk = FALSE;
-        }
+    /* Phase 1: Enable test signing (DSE bypass tanpa BYOVD — no PFN risk) */
+    LogInfo(L"Enabling test signing (bcdedit)...");
+    if (!EnableTestSigning()) {
+        LogFail(L"Test signing gagal — pastikan Secure Boot OFF di BIOS");
+        goto cleanup_files;
     }
-    if (!vulnOk) {
-        LogInfo(L"NAL failed, trying AMI...");
-        vulnOk = TryLoadVulnDriver(tmpDir, L"SawafV1X64_1.sys",
-            AMI_SERVICE_NAME, AMI_DEVICE_NAME, VULN_AMI);
-    }
-    if (!vulnOk) {
-        LogInfo(L"AMI failed, trying RTKIO (limited scan)...");
-        vulnOk = TryLoadVulnDriver(tmpDir, L"rtkiow10x64.sys",
-            RTKIO_SERVICE_NAME, RTKIO_DEVICE_NAME, VULN_RTKIO);
-    }
-    if (!vulnOk) { LogFail(L"BYOVD failed (all 3 drivers)"); goto cleanup_files; }
-    LogOk(L"BYOVD loaded (%s%s)",
-        g_VulnType==VULN_NAL?L"NAL":g_VulnType==VULN_AMI?L"AMI":L"RTKIO",
-        g_NalKvaSupport?L" +KVA":L"");
 
-    /* Phase 2: DSE bypass via DTB + page-table walk */
-    FindModuleBases();
-    if (!g_NtBase) { LogFail(L"ntoskrnl not found"); UnloadVulnDriver(); goto cleanup_files; }
-    LogInfo(L"DSE bypass (NtBase=%llX, CiBase=%llX, driver=%s)...",
-        (ULONG64)g_NtBase, (ULONG64)g_CiBase,
-        g_VulnType==VULN_NAL?L"NAL":g_VulnType==VULN_AMI?L"AMI":L"RTKIO");
-    if (!DirectDSEBypass()) { LogFail(L"DSE bypass failed"); UnloadVulnDriver(); goto cleanup_files; }
-    LogOk(L"DSE disabled (direct physical)");
-
-    /* Phase 4: Install boot driver */
+    /* Phase 2: Install boot driver as boot-start */
     SeedInit();
-    {
-        WCHAR sysDir[MAX_PATH]; GetSystemDirectoryW(sysDir, MAX_PATH);
-        WCHAR sysDrvPath[MAX_PATH];
-        swprintf_s(sysDrvPath, MAX_PATH, L"%s\\drivers\\hwidsvc.sys", sysDir);
-        if (!CopyFileW(spooferPath, sysDrvPath, FALSE)) {
-            LogFail(L"Failed to copy driver to System32");
-            DirectDSERestore(); UnloadVulnDriver(); goto cleanup_files;
-        }
-        if (!SvcCreateBootDriver(sysDrvPath, L"hwidsvc")) {
-            LogFail(L"Boot driver registration failed");
-            DirectDSERestore(); UnloadVulnDriver(); goto cleanup_files;
-        }
-        LogOk(L"Boot driver registered: hwidsvc");
-
-        SC_HANDLE scm = OpenSCManagerW(NULL,NULL,SC_MANAGER_CREATE_SERVICE);
-        if (scm) {
-            SC_HANDLE svc = OpenServiceW(scm,L"hwidsvc",SERVICE_ALL_ACCESS);
-            if (svc) { StartServiceW(svc,0,NULL); CloseServiceHandle(svc); }
-            CloseServiceHandle(scm);
-        }
+    if (!InstallBootDriverSimple(spooferPath, L"hwidsvc", L"hwidsvc.sys")) {
+        LogFail(L"Boot driver install gagal");
+        goto cleanup_files;
     }
 
-    /* Phase 5: Restore DSE */
-    DirectDSERestore();
-    LogOk(L"DSE restored");
-    UnloadVulnDriver();
-
-    /* Phase 6: Permanent spoof too */
+    /* Phase 3: Permanent registry spoof */
     if (!LoadSpoofConfig()) { GenerateSpoofConfig(); SaveSpoofConfig(); }
     SpoofSmbiosRegistry();
     SpoofBiosRegistry();
@@ -2707,15 +2682,13 @@ static DWORD ThreadBootDriverInstallInner(void)
     SpoofSecureBootRegistry();
     FlushNetworkState();
 
-    LogOk(L"Boot driver + permanent spoof complete!");
+    LogOk(L"Boot driver + registry spoof complete!");
+    LogInfo(L"RESTART PC untuk aktivasi driver (test signing + SecureBoot akan disembunyikan oleh driver)");
     g_MoboLocked = TRUE;
     InvalidateRect(g_hWnd, NULL, FALSE);
 
 cleanup_files:
     DeleteFileW(spooferPath);
-    DeleteFileW(rtkioPath);
-    DeleteFileW(nalPath);
-    DeleteFileW(amiPath);
     RemoveDirectoryW(tmpDir);
     return 0;
 }
@@ -2773,86 +2746,18 @@ static DWORD WINAPI ThreadTpmSpoof(LPVOID lpParam)
         LogInfo(L"TPM driver embedded — extracting...");
         WCHAR tmpDir[MAX_PATH];
         GetTempDriverDir(tmpDir, MAX_PATH);
-        WCHAR tpmPath[MAX_PATH], rtkioPath[MAX_PATH], nalPath[MAX_PATH];
+        WCHAR tpmPath[MAX_PATH];
         swprintf_s(tpmPath, MAX_PATH, L"%shwid_tpm.sys", tmpDir);
-        swprintf_s(rtkioPath, MAX_PATH, L"%srtkiow10x64.sys", tmpDir);
-        swprintf_s(nalPath, MAX_PATH, L"%ssawaf64e.sys", tmpDir);
 
-        WCHAR amiPath[MAX_PATH];
-        swprintf_s(amiPath, MAX_PATH, L"%sSawafV1X64_1.sys", tmpDir);
-
-        BOOL drvOk = ExtractResource(IDR_TPM_SYS, tpmPath);
-        ExtractResource(IDR_RTKIO_SYS, rtkioPath);
-        ExtractResource(IDR_NAL_SYS, nalPath);
-        PatchNalValidateRange(nalPath);
-        ExtractResource(IDR_SAWV1_SYS, amiPath);
-        LogInfo(L"[6/6] Drivers extracted, loading BYOVD...");
-        if (drvOk) {
-            struct { LPCWSTR file; LPCWSTR svc; LPCWSTR dev; VULN_DRIVER_TYPE type; LPCWSTR name; } byovd[] = {
-                { L"sawaf64e.sys", NAL_SERVICE_NAME, NAL_DEVICE_NAME, VULN_NAL, L"NAL" },
-                { L"SawafV1X64_1.sys", AMI_SERVICE_NAME, AMI_DEVICE_NAME, VULN_AMI, L"AMI" },
-                { L"rtkiow10x64.sys", RTKIO_SERVICE_NAME, RTKIO_DEVICE_NAME, VULN_RTKIO, L"RTKIO" },
-            };
-            BOOL memOk = FALSE;
-            for (int bi = 0; bi < 3 && !memOk; bi++) {
-                LogInfo(L"[6/6] Trying %s...", byovd[bi].name);
-                if (!TryLoadVulnDriver(tmpDir, byovd[bi].file, byovd[bi].svc, byovd[bi].dev, byovd[bi].type)) {
-                    LogInfo(L"[6/6] %s: load failed (err=%lu)", byovd[bi].name, GetLastError());
-                    continue;
-                }
-                LogOk(L"[6/6] %s loaded, testing...", byovd[bi].name);
-                if (byovd[bi].type == VULN_NAL) {
-                    if (NalTestKva()) {
-                        LogOk(L"[6/6] NAL kernel VA OK (no PFN risk)");
-                        memOk = TRUE;
-                    } else {
-                        LogInfo(L"[6/6] NAL KVA failed, unloading (skip MAP to avoid PFN crash)...");
-                        UnloadVulnDriver();
-                    }
-                } else {
-                    g_PhysDbg = TRUE;
-                    UCHAR testBuf[8] = {0};
-                    if (PhysRead(0x1000, testBuf, 8) && (testBuf[0]|testBuf[1]|testBuf[2]|testBuf[3])) {
-                        LogOk(L"[6/6] %s PhysRead OK (%02X %02X %02X %02X)",
-                            byovd[bi].name, testBuf[0], testBuf[1], testBuf[2], testBuf[3]);
-                        memOk = TRUE;
-                    } else {
-                        LogInfo(L"[6/6] %s test failed, unloading...", byovd[bi].name);
-                        UnloadVulnDriver();
-                    }
-                }
-            }
-            if (memOk) {
-                    FindModuleBases();
-                    LogInfo(L"[6/6] Direct DSE bypass (NtBase=%llX)...", (ULONG64)g_NtBase);
-                    if (g_NtBase && DirectDSEBypass()) {
-                        LogOk(L"DSE disabled (direct physical)");
-                        WCHAR sysDir[MAX_PATH]; GetSystemDirectoryW(sysDir, MAX_PATH);
-                        WCHAR sysDrvPath[MAX_PATH];
-                        swprintf_s(sysDrvPath, MAX_PATH, L"%s\\drivers\\hwidtpm.sys", sysDir);
-                        CopyFileW(tpmPath, sysDrvPath, FALSE);
-                        SvcCreateBootDriver(sysDrvPath, L"hwidtpm");
-                        SC_HANDLE scm = OpenSCManagerW(NULL,NULL,SC_MANAGER_CREATE_SERVICE);
-                        if (scm) {
-                            SC_HANDLE svc = OpenServiceW(scm,L"hwidtpm",SERVICE_ALL_ACCESS);
-                            if (svc) { StartServiceW(svc,0,NULL); CloseServiceHandle(svc); }
-                            CloseServiceHandle(scm);
-                        }
-                        LogOk(L"TPM boot driver installed: hwidtpm");
-                        DirectDSERestore();
-                        LogOk(L"DSE restored");
-                    } else {
-                        LogFail(L"[6/6] DSE bypass failed (NtBase=%p)", (void*)g_NtBase);
-                    }
-                    UnloadVulnDriver();
-            } else {
-                LogFail(L"[6/6] All BYOVD drivers failed PhysRead — registry-only TPM spoof");
-                CheckHVCIStatus();
-            }
+        if (ExtractResource(IDR_TPM_SYS, tpmPath)) {
+            LogInfo(L"[6/6] Enabling test signing + installing TPM boot driver...");
+            EnableTestSigning();
+            if (InstallBootDriverSimple(tpmPath, L"hwidtpm", L"hwidtpm.sys"))
+                LogOk(L"TPM boot driver installed: hwidtpm");
+            else
+                LogFail(L"[6/6] TPM boot driver install gagal");
         }
         DeleteFileW(tpmPath);
-        DeleteFileW(rtkioPath);
-        DeleteFileW(nalPath);
         RemoveDirectoryW(tmpDir);
     } else {
         LogInfo(L"[6/6] No TPM driver embedded, registry-only mode");
@@ -2896,89 +2801,21 @@ static DWORD WINAPI ThreadPermanentSpoof(LPVOID lpParam)
     __try {
     HRSRC hTest = FindResourceW(g_hInst, MAKEINTRESOURCE(IDR_SPOOFER_SYS), RT_RCDATA);
     if (hTest) {
-        LogInfo(L"Embedded drivers detected — extracting...");
+        LogInfo(L"Embedded driver detected — extracting...");
         WCHAR tmpDir[MAX_PATH];
         GetTempDriverDir(tmpDir, MAX_PATH);
-        WCHAR spooferPath[MAX_PATH], rtkioPath[MAX_PATH], nalPath2[MAX_PATH];
+        WCHAR spooferPath[MAX_PATH];
         swprintf_s(spooferPath, MAX_PATH, L"%shwid_spoofer.sys", tmpDir);
-        swprintf_s(rtkioPath, MAX_PATH, L"%srtkiow10x64.sys", tmpDir);
-        swprintf_s(nalPath2, MAX_PATH, L"%ssawaf64e.sys", tmpDir);
 
-        WCHAR amiPath2[MAX_PATH];
-        swprintf_s(amiPath2, MAX_PATH, L"%sSawafV1X64_1.sys", tmpDir);
-
-        BOOL drvOk = ExtractResource(IDR_SPOOFER_SYS, spooferPath);
-        ExtractResource(IDR_RTKIO_SYS, rtkioPath);
-        ExtractResource(IDR_NAL_SYS, nalPath2);
-        PatchNalValidateRange(nalPath2);
-        ExtractResource(IDR_SAWV1_SYS, amiPath2);
-        LogInfo(L"[3/9] Drivers extracted, loading BYOVD...");
-        if (drvOk) {
-            struct { LPCWSTR file; LPCWSTR svc; LPCWSTR dev; VULN_DRIVER_TYPE type; LPCWSTR name; } bd[] = {
-                { L"sawaf64e.sys", NAL_SERVICE_NAME, NAL_DEVICE_NAME, VULN_NAL, L"NAL" },
-                { L"SawafV1X64_1.sys", AMI_SERVICE_NAME, AMI_DEVICE_NAME, VULN_AMI, L"AMI" },
-                { L"rtkiow10x64.sys", RTKIO_SERVICE_NAME, RTKIO_DEVICE_NAME, VULN_RTKIO, L"RTKIO" },
-            };
-            BOOL memOk2 = FALSE;
-            for (int bi = 0; bi < 3 && !memOk2; bi++) {
-                LogInfo(L"[3/9] Trying %s...", bd[bi].name);
-                if (!TryLoadVulnDriver(tmpDir, bd[bi].file, bd[bi].svc, bd[bi].dev, bd[bi].type)) {
-                    LogInfo(L"[3/9] %s: load failed (err=%lu)", bd[bi].name, GetLastError());
-                    continue;
-                }
-                LogOk(L"[3/9] %s loaded, testing...", bd[bi].name);
-                if (bd[bi].type == VULN_NAL) {
-                    if (NalTestKva()) {
-                        LogOk(L"[3/9] NAL kernel VA OK (no PFN risk)");
-                        memOk2 = TRUE;
-                    } else {
-                        LogInfo(L"[3/9] NAL KVA failed, unloading (skip MAP)...");
-                        UnloadVulnDriver();
-                    }
-                } else {
-                    g_PhysDbg = TRUE;
-                    UCHAR tb[8]={0};
-                    if (PhysRead(0x1000, tb, 8) && (tb[0]|tb[1]|tb[2]|tb[3])) {
-                        LogOk(L"[3/9] %s PhysRead OK (%02X %02X %02X %02X)",
-                            bd[bi].name, tb[0],tb[1],tb[2],tb[3]);
-                        memOk2 = TRUE;
-                    } else {
-                        LogInfo(L"[3/9] %s test failed, unloading...", bd[bi].name);
-                        UnloadVulnDriver();
-                    }
-                }
-            }
-            if (memOk2) {
-                    FindModuleBases();
-                    LogInfo(L"[3/9] Direct DSE bypass (NtBase=%llX)...", (ULONG64)g_NtBase);
-                    if (g_NtBase && DirectDSEBypass()) {
-                        LogOk(L"DSE disabled (direct physical)");
-                        WCHAR sysDir[MAX_PATH]; GetSystemDirectoryW(sysDir, MAX_PATH);
-                        WCHAR sysDrvPath[MAX_PATH];
-                        swprintf_s(sysDrvPath, MAX_PATH, L"%s\\drivers\\hwidsvc.sys", sysDir);
-                        CopyFileW(spooferPath, sysDrvPath, FALSE);
-                        SvcCreateBootDriver(sysDrvPath, L"hwidsvc");
-                        SC_HANDLE scm = OpenSCManagerW(NULL,NULL,SC_MANAGER_CREATE_SERVICE);
-                        if (scm) {
-                            SC_HANDLE svc = OpenServiceW(scm,L"hwidsvc",SERVICE_ALL_ACCESS);
-                            if (svc) { StartServiceW(svc,0,NULL); CloseServiceHandle(svc); }
-                            CloseServiceHandle(scm);
-                        }
-                        LogOk(L"Boot driver installed");
-                        DirectDSERestore();
-                        LogOk(L"DSE restored");
-                    } else {
-                        LogFail(L"[3/9] DSE bypass failed (NtBase=%p)", (void*)g_NtBase);
-                    }
-                    UnloadVulnDriver();
-            } else {
-                LogFail(L"[3/9] All BYOVD drivers failed PhysRead — registry-only spoof");
-                CheckHVCIStatus();
-            }
+        if (ExtractResource(IDR_SPOOFER_SYS, spooferPath)) {
+            LogInfo(L"[3/9] Enabling test signing + installing boot driver...");
+            EnableTestSigning();
+            if (InstallBootDriverSimple(spooferPath, L"hwidsvc", L"hwidsvc.sys"))
+                LogOk(L"Boot driver installed (restart PC untuk aktivasi)");
+            else
+                LogFail(L"[3/9] Boot driver install gagal");
         }
         DeleteFileW(spooferPath);
-        DeleteFileW(rtkioPath);
-        DeleteFileW(nalPath2);
         RemoveDirectoryW(tmpDir);
     }
     } __except(EXCEPTION_EXECUTE_HANDLER) {

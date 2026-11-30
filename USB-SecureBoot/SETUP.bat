@@ -1,18 +1,10 @@
 @echo off
-title HWID Spoofer USB Setup (PreLoader + HashTool)
+title HWID Spoofer USB Setup v10.0 (PreLoader + Runtime Driver)
 echo.
 echo  =============================================
-echo    HWID Spoofer v8.0 - USB Setup
-echo    PreLoader + HashTool (Secure Boot ON)
+echo    HWID Spoofer v10.0 - USB Setup
+echo    PreLoader + Runtime Driver Architecture
 echo  =============================================
-echo.
-echo  BEFORE RUNNING THIS SCRIPT:
-echo    1. Download PreLoader.efi and HashTool.efi
-echo       from Linux Foundation (Microsoft-signed)
-echo    2. Place them in this folder
-echo    3. Download hwid.efi from GitHub Actions artifacts
-echo       (hwid-spoofer-release)
-echo    4. Place hwid.efi in this folder
 echo.
 
 set /p USBDRIVE="Enter USB drive letter (e.g. E): "
@@ -26,28 +18,20 @@ if not exist "%USBDRIVE%:\" (
 echo.
 echo [CHECK] Verifying required files...
 
-if not exist "PreLoader.efi" (
-    echo [ERROR] PreLoader.efi not found in current folder!
-    echo         Download from Linux Foundation
+set "MISSING=0"
+if not exist "PreLoader.efi"  (echo [MISS] PreLoader.efi & set "MISSING=1")
+if not exist "HashTool.efi"   (echo [MISS] HashTool.efi & set "MISSING=1")
+if not exist "loader.efi"     (echo [MISS] loader.efi & set "MISSING=1")
+if not exist "hwid_rt.efi"    (echo [MISS] hwid_rt.efi & set "MISSING=1")
+
+if "%MISSING%"=="1" (
+    echo [ERROR] Missing files above. All must be in this folder.
     pause
     exit /b 1
 )
 
-if not exist "HashTool.efi" (
-    echo [ERROR] HashTool.efi not found in current folder!
-    echo         Download from Linux Foundation
-    pause
-    exit /b 1
-)
-
-if not exist "hwid.efi" (
-    echo [ERROR] hwid.efi not found in current folder!
-    echo         Download from GitHub Actions artifacts
-    pause
-    exit /b 1
-)
-
-echo [OK] All files found
+echo [OK] All required files found
+if exist "hwid_spoofer.sys" (echo [OK] hwid_spoofer.sys found ^(kernel driver^)) else (echo [INFO] hwid_spoofer.sys not found ^(optional^))
 echo.
 
 echo [STEP 1] Creating EFI boot structure...
@@ -56,11 +40,19 @@ mkdir "%USBDRIVE%:\EFI\BOOT" 2>nul
 echo [STEP 2] Copying PreLoader as BOOTX64.EFI...
 copy /Y "PreLoader.efi" "%USBDRIVE%:\EFI\BOOT\BOOTX64.EFI"
 
-echo [STEP 3] Copying hwid.efi as loader.efi...
-copy /Y "hwid.efi" "%USBDRIVE%:\EFI\BOOT\loader.efi"
+echo [STEP 3] Copying loader.efi...
+copy /Y "loader.efi" "%USBDRIVE%:\EFI\BOOT\loader.efi"
 
-echo [STEP 4] Copying HashTool.efi...
+echo [STEP 4] Copying hwid_rt.efi (runtime driver)...
+copy /Y "hwid_rt.efi" "%USBDRIVE%:\EFI\BOOT\hwid_rt.efi"
+
+echo [STEP 5] Copying HashTool.efi...
 copy /Y "HashTool.efi" "%USBDRIVE%:\EFI\BOOT\HashTool.efi"
+
+if exist "hwid_spoofer.sys" (
+    echo [STEP 6] Copying hwid_spoofer.sys (kernel driver)...
+    copy /Y "hwid_spoofer.sys" "%USBDRIVE%:\EFI\BOOT\hwid_spoofer.sys"
+)
 
 echo.
 echo  =============================================
@@ -69,9 +61,11 @@ echo  =============================================
 echo.
 echo    Drive: %USBDRIVE%:\
 echo    Structure:
-echo      EFI\BOOT\BOOTX64.EFI  = PreLoader (MS-signed)
-echo      EFI\BOOT\loader.efi   = HWID Spoofer v8.0
-echo      EFI\BOOT\HashTool.efi = Hash enrollment tool
+echo      EFI\BOOT\BOOTX64.EFI      = PreLoader (MS-signed)
+echo      EFI\BOOT\loader.efi       = Boot loader (chains hwid_rt + Windows)
+echo      EFI\BOOT\hwid_rt.efi      = EFI runtime driver (all spoofing)
+echo      EFI\BOOT\hwid_spoofer.sys = Kernel driver (auto-injected)
+echo      EFI\BOOT\HashTool.efi     = Hash enrollment tool
 echo.
 echo  =============================================
 echo    FIRST TIME BOOT (hash enrollment)
@@ -81,30 +75,31 @@ echo    1. Reboot, press F12 for boot menu
 echo    2. Select USB drive (UEFI mode)
 echo    3. PreLoader shows "Failed to start loader"
 echo    4. Press OK - HashTool opens
-echo    5. Select "Enroll hash"
-echo    6. Navigate to loader.efi, select it
-echo    7. Confirm - press Y
-echo    8. Select "Exit"
-echo    9. Reboot, boot from USB again
-echo   10. Done! Hash is saved permanently.
+echo    5. Select "Enroll hash" then navigate to loader.efi
+echo    6. Confirm with Y, then "Exit"
+echo    7. Reboot, boot from USB again
+echo    8. Done! Hash is saved permanently.
 echo.
 echo  =============================================
 echo    EVERY TIME (after hash enrolled)
 echo  =============================================
 echo.
 echo    1. Boot from USB (F12)
-echo    2. hwid.efi runs automatically:
-echo       - Spoofs SMBIOS (full random, no Lenovo trace)
-echo       - Spoofs NIC MAC
-echo       - Spoofs Disk Identity
-echo       - Arms kernel hooks (disk/NIC/SMBIOS)
+echo    2. EFI runtime driver runs automatically:
+echo       - SMBIOS serials randomized (LENOVO kept)
+echo       - NIC MAC spoofed
+echo       - Secure Boot = ON (hooked)
+echo       - TPM protocol hooked + log frozen
+echo       - WBCL hijacked
+echo       - DSE disabled (CI.dll patched in memory)
+echo       - Kernel hooks armed (disk/NIC dispatch)
+echo       - hwid_spoofer.sys manual-mapped into kernel
 echo    3. Windows boots with all HWIDs spoofed
 echo    4. Play Valorant
 echo.
 echo    Secure Boot stays ON the entire time!
-echo    No driver needed. No PostBoot needed.
-echo    Internal disk NOT modified - unplug USB to
-echo    boot normal Windows with original HWIDs.
+echo    Internal disk NOT modified.
+echo    Unplug USB = boot normal Windows.
 echo  =============================================
 echo.
 pause
