@@ -761,6 +761,36 @@ static DWORD g_AmiWorkingIoctl = 0;
 static BOOL  g_NalKvaSupport = FALSE;
 static BOOL  g_PhysDbg = TRUE;
 
+/* Patch sawaf64e.sys validate_range to always return TRUE (allow RAM access).
+   validate_range at file offset 0x4C10 rejects physical addresses in RAM range.
+   Patch: mov eax, 1; ret (B8 01 00 00 00 C3) — 6 bytes. */
+static BOOL PatchNalValidateRange(LPCWSTR sysPath)
+{
+    HANDLE hFile = CreateFileW(sysPath, GENERIC_READ|GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    if (hFile == INVALID_HANDLE_VALUE) { LogFail(L"NAL patch: open failed %lu", GetLastError()); return FALSE; }
+    DWORD fsz = GetFileSize(hFile, NULL);
+    if (fsz < 0x4C16) { CloseHandle(hFile); LogFail(L"NAL patch: file too small"); return FALSE; }
+    BYTE verify[6];
+    DWORD rd;
+    SetFilePointer(hFile, 0x4C10, NULL, FILE_BEGIN);
+    ReadFile(hFile, verify, 6, &rd, NULL);
+    if (verify[0] == 0xB8 && verify[5] == 0xC3) {
+        CloseHandle(hFile); LogInfo(L"NAL patch: already patched"); return TRUE;
+    }
+    if (verify[0] != 0x8B || verify[1] != 0xC2) {
+        CloseHandle(hFile);
+        LogFail(L"NAL patch: unexpected bytes at 0x4C10: %02X%02X (expected 8BC2)", verify[0], verify[1]);
+        return FALSE;
+    }
+    BYTE patch[6] = { 0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3 };
+    DWORD wr;
+    SetFilePointer(hFile, 0x4C10, NULL, FILE_BEGIN);
+    WriteFile(hFile, patch, 6, &wr, NULL);
+    CloseHandle(hFile);
+    LogOk(L"NAL patch: validate_range patched (RAM access enabled)");
+    return TRUE;
+}
+
 /* NAL command-based protocol: read/write kernel VA directly (no MmMapIoSpace, no PFN corruption) */
 #define NAL_CMD_READ_DWORD  0x0F
 #define NAL_CMD_WRITE_DWORD 0x15
@@ -2613,6 +2643,7 @@ static DWORD ThreadBootDriverInstallInner(void)
     WCHAR nalPath[MAX_PATH];
     swprintf_s(nalPath, MAX_PATH, L"%ssawaf64e.sys", tmpDir);
     ExtractResource(IDR_NAL_SYS, nalPath);
+    PatchNalValidateRange(nalPath);
 
     WCHAR amiPath[MAX_PATH];
     swprintf_s(amiPath, MAX_PATH, L"%sSawafV1X64_1.sys", tmpDir);
@@ -2620,21 +2651,22 @@ static DWORD ThreadBootDriverInstallInner(void)
 
     LogOk(L"Drivers extracted");
 
-    /* Phase 1: BYOVD — try NAL (kernel VA) → AMI → RTKIO */
+    /* Phase 1: BYOVD — try NAL (patched, full RAM access) → AMI → RTKIO */
     LogInfo(L"Loading BYOVD...");
     BOOL vulnOk = TryLoadVulnDriver(tmpDir, L"sawaf64e.sys",
         NAL_SERVICE_NAME, NAL_DEVICE_NAME, VULN_NAL);
     if (vulnOk) {
-        if (NalTestKva()) {
-            LogOk(L"NAL kernel VA access confirmed — zero PFN risk path");
-        } else {
-            LogInfo(L"NAL KVA test failed, trying PhysRead...");
-            g_PhysDbg = TRUE;
-            UCHAR tb[8] = {0};
-            if (!PhysRead(0x1000, tb, 8) || !(tb[0]|tb[1]|tb[2]|tb[3])) {
-                LogInfo(L"NAL PhysRead also failed, unloading...");
-                UnloadVulnDriver(); vulnOk = FALSE;
+        g_PhysDbg = TRUE;
+        UCHAR tb[8] = {0};
+        if (PhysRead(0x1000, tb, 8) && (tb[0]|tb[1]|tb[2]|tb[3])) {
+            LogOk(L"NAL PhysRead OK after patch (%02X %02X %02X %02X)",
+                tb[0], tb[1], tb[2], tb[3]);
+            if (NalTestKva()) {
+                LogOk(L"NAL kernel VA access confirmed — zero PFN risk path");
             }
+        } else {
+            LogInfo(L"NAL PhysRead still failed after patch, unloading...");
+            UnloadVulnDriver(); vulnOk = FALSE;
         }
     }
     if (!vulnOk) {
@@ -2779,6 +2811,7 @@ static DWORD WINAPI ThreadTpmSpoof(LPVOID lpParam)
         BOOL drvOk = ExtractResource(IDR_TPM_SYS, tpmPath);
         ExtractResource(IDR_RTKIO_SYS, rtkioPath);
         ExtractResource(IDR_NAL_SYS, nalPath);
+        PatchNalValidateRange(nalPath);
         ExtractResource(IDR_SAWV1_SYS, amiPath);
         LogInfo(L"[6/6] Drivers extracted, loading BYOVD...");
         if (drvOk) {
@@ -2899,6 +2932,7 @@ static DWORD WINAPI ThreadPermanentSpoof(LPVOID lpParam)
         BOOL drvOk = ExtractResource(IDR_SPOOFER_SYS, spooferPath);
         ExtractResource(IDR_RTKIO_SYS, rtkioPath);
         ExtractResource(IDR_NAL_SYS, nalPath2);
+        PatchNalValidateRange(nalPath2);
         ExtractResource(IDR_SAWV1_SYS, amiPath2);
         LogInfo(L"[3/9] Drivers extracted, loading BYOVD...");
         if (drvOk) {
