@@ -4477,12 +4477,9 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
      *   Phase 13: GenerateFakeTpmIds   — TPM key gen
      *   Phase 14: VmxInit              — VT-x (broken, stays off)
      */
-    /* Phase 6: Disk IOCTL hook — intercept STORAGE_QUERY_PROPERTY */
-    st = InstallDiskHook();
-    if (NT_SUCCESS(st))
-        DbgPrint("[HWID] Disk IOCTL hook active\n");
-    else
-        DbgPrint("[HWID] Disk hook failed (0x%08X)\n", st);
+    /* Phase 6: Disk IOCTL hook — DISABLED to isolate BSOD source */
+    /* st = InstallDiskHook(); */
+    DbgPrint("[HWID] Phase 6 (disk hook) DISABLED — isolating BSOD\n");
 
     /* Phase 11: NtQuerySystemInformation hook — raw SMBIOS + SecureBoot + ACPI */
     st = InstallNtQsiHook();
