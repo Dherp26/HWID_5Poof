@@ -1353,12 +1353,15 @@ static NTSTATUS NTAPI TbsCompletionRoutine(
     }
 
     if (ctx->OrigRoutine) {
+        PIO_COMPLETION_ROUTINE origRoutine = ctx->OrigRoutine;
+        PVOID origContext = ctx->OrigContext;
+        UCHAR origControl = ctx->OrigControl;
         PIO_STACK_LOCATION sp = IoGetCurrentIrpStackLocation(Irp);
-        sp->CompletionRoutine = ctx->OrigRoutine;
-        sp->Context = ctx->OrigContext;
-        sp->Control = ctx->OrigControl;
+        sp->CompletionRoutine = origRoutine;
+        sp->Context = origContext;
+        sp->Control = origControl;
         ExFreePoolWithTag(ctx, POOL_TAG);
-        return ctx->OrigRoutine(DeviceObject, Irp, ctx->OrigContext);
+        return origRoutine(DeviceObject, Irp, origContext);
     }
 
     ExFreePoolWithTag(ctx, POOL_TAG);
@@ -1522,12 +1525,15 @@ static NTSTATUS NTAPI TpmCompletionRoutine(
     }
 
     if (ctx->OrigRoutine) {
+        PIO_COMPLETION_ROUTINE origRoutine = ctx->OrigRoutine;
+        PVOID origContext = ctx->OrigContext;
+        UCHAR origControl = ctx->OrigControl;
         PIO_STACK_LOCATION sp = IoGetCurrentIrpStackLocation(Irp);
-        sp->CompletionRoutine = ctx->OrigRoutine;
-        sp->Context = ctx->OrigContext;
-        sp->Control = ctx->OrigControl;
+        sp->CompletionRoutine = origRoutine;
+        sp->Context = origContext;
+        sp->Control = origControl;
         ExFreePoolWithTag(ctx, POOL_TAG);
-        return ctx->OrigRoutine(DeviceObject, Irp, ctx->OrigContext);
+        return origRoutine(DeviceObject, Irp, origContext);
     }
 
     ExFreePoolWithTag(ctx, POOL_TAG);
@@ -2152,24 +2158,24 @@ static NTSTATUS InstallNtQsiHook(void)
 
     RtlCopyMemory(g_NtQsiOrigBytes, g_NtQsiAddr, g_NtQsiHookSize);
 
-    PUCHAR trampoline = ExAllocatePoolWithTag(NonPagedPool, 128, POOL_TAG);
-    if (!trampoline) return STATUS_INSUFFICIENT_RESOURCES;
-
-    RtlCopyMemory(trampoline, g_NtQsiOrigBytes, g_NtQsiHookSize);
-
-    /* jmp [rip+0] / dq ZwQSI+hookSize */
-    trampoline[g_NtQsiHookSize]     = 0xFF;
-    trampoline[g_NtQsiHookSize + 1] = 0x25;
-    *(UINT32*)(trampoline + g_NtQsiHookSize + 2) = 0;
-    *(UINT64*)(trampoline + g_NtQsiHookSize + 6) = (UINT64)(p + g_NtQsiHookSize);
-
-    g_OrigNtQsi = (PFN_NTQUERYSYSTEMINFORMATION)trampoline;
+    /*
+     * Instead of a pool-allocated trampoline (NonPagedPool may NOT be
+     * executable when HVCI / VBS is active), call the Nt export directly.
+     * NtQuerySystemInformation is exported by ntoskrnl and lives in
+     * already-executable code pages.  Callers of ZwQSI are always
+     * kernel-mode threads, so PreviousMode is already KernelMode.
+     */
+    UNICODE_STRING ntName = RTL_CONSTANT_STRING(L"NtQuerySystemInformation");
+    g_OrigNtQsi = (PFN_NTQUERYSYSTEMINFORMATION)MmGetSystemRoutineAddress(&ntName);
+    if (!g_OrigNtQsi) {
+        DbgPrint("[HWID] Cannot find NtQuerySystemInformation export\n");
+        return STATUS_NOT_FOUND;
+    }
+    DbgPrint("[HWID] NtQuerySystemInformation @ %p (direct call, no trampoline)\n",
+             g_OrigNtQsi);
 
     PMDL mdl = IoAllocateMdl(g_NtQsiAddr, g_NtQsiHookSize, FALSE, FALSE, NULL);
-    if (!mdl) {
-        ExFreePoolWithTag(trampoline, POOL_TAG);
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
+    if (!mdl) return STATUS_INSUFFICIENT_RESOURCES;
 
     MmProbeAndLockPages(mdl, KernelMode, IoWriteAccess);
     PVOID mapped = MmMapLockedPagesSpecifyCache(mdl, KernelMode,
@@ -3125,12 +3131,15 @@ static NTSTATUS NTAPI NdisCompletionRoutine(
     }
 
     if (ctx->OrigRoutine) {
+        PIO_COMPLETION_ROUTINE origRoutine = ctx->OrigRoutine;
+        PVOID origContext = ctx->OrigContext;
+        UCHAR origControl = ctx->OrigControl;
         PIO_STACK_LOCATION sp = IoGetCurrentIrpStackLocation(Irp);
-        sp->CompletionRoutine = ctx->OrigRoutine;
-        sp->Context = ctx->OrigContext;
-        sp->Control = ctx->OrigControl;
+        sp->CompletionRoutine = origRoutine;
+        sp->Context = origContext;
+        sp->Control = origControl;
         ExFreePoolWithTag(ctx, POOL_TAG);
-        return ctx->OrigRoutine(DeviceObject, Irp, ctx->OrigContext);
+        return origRoutine(DeviceObject, Irp, origContext);
     }
 
     ExFreePoolWithTag(ctx, POOL_TAG);
