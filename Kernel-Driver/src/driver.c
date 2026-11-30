@@ -4383,13 +4383,7 @@ VOID DriverUnload(PDRIVER_OBJECT DriverObject)
 {
     UNREFERENCED_PARAMETER(DriverObject);
 
-    /* VT-x disabled — no devirtualize needed */
-
-    RemoveNtQsiHook();
-    RemoveNdisHook();
-    RemoveTpmHook();
-    RemoveTbsHook();
-    RemoveDiskHook();
+    /* All hooks disabled — nothing to remove */
 
     if (g_OrigSmbios)  ExFreePoolWithTag(g_OrigSmbios, POOL_TAG);
     if (g_SpoofSmbios) ExFreePoolWithTag(g_SpoofSmbios, POOL_TAG);
@@ -4442,67 +4436,25 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     /* Phase 5: Nuke ACPI firmware tables (MSDM/SLIC) */
     NukeAcpiTables();
 
-    /* Phase 6: Install kernel IOCTL hooks */
-    st = InstallDiskHook();
-    if (NT_SUCCESS(st))
-        DbgPrint("[HWID] Disk IOCTL hook active\n");
-    else
-        DbgPrint("[HWID] Disk hook failed (0x%08X)\n", st);
-
-    /* Phase 7: TPM/TBS hook for PCR7 interception */
-    st = InstallTbsHook();
-    if (NT_SUCCESS(st))
-        DbgPrint("[HWID] TBS hook active\n");
-    else
-        DbgPrint("[HWID] TBS hook failed (0x%08X)\n", st);
-
-    /* Phase 8: TPM device hook for direct PCR7 access */
-    st = InstallTpmHook();
-    if (NT_SUCCESS(st))
-        DbgPrint("[HWID] TPM device hook active\n");
-    else
-        DbgPrint("[HWID] TPM device hook failed (0x%08X)\n", st);
-
-    /* Phase 9: NDIS MAC address hook (kernel-level, not just registry) */
-    st = InstallNdisHook();
-    if (NT_SUCCESS(st))
-        DbgPrint("[HWID] NDIS MAC hook active\n");
-    else
-        DbgPrint("[HWID] NDIS hook failed (0x%08X)\n", st);
-
-    /* Phase 10: Patch kernel SeSecureBootEnabled global */
-    PatchSeSecureBootEnabled();
-    if (g_SbPatched)
-        DbgPrint("[HWID] Kernel SecureBoot patched to TRUE\n");
-    else
-        DbgPrint("[HWID] SeSecureBootEnabled already TRUE or not found\n");
-
-    /* Phase 10b: Patch ci!g_CiOptions — clear TESTSIGN bit */
-    PatchCiOptions();
-
-    /* Phase 11: NtQuerySystemInformation hook for SMBIOS + SecureBoot + ACPI */
-    st = InstallNtQsiHook();
-    if (NT_SUCCESS(st))
-        DbgPrint("[HWID] NtQSI hook active\n");
-    else
-        DbgPrint("[HWID] NtQSI hook failed (0x%08X)\n", st);
-
-    /* Phase 12: Forensic cleanup — wipe hardware fingerprint traces */
-    ApplyForensicCleanup();
-
-    /* Phase 13: Generate fake TPM identity keys */
-    GenerateFakeTpmIds();
-    DbgPrint("[HWID] TPM EK/SRK/AIK keys + firmware IDs generated\n");
-
     /*
-     * Phase 14: VT-x hypervisor for CPUID interception — DISABLED
-     * The VMX code lacks a proper assembly trampoline for VMLAUNCH and
-     * VM-exit register save/restore, causing SYSTEM_THREAD_EXCEPTION
-     * (ACCESS_VIOLATION in ntoskrnl) on boot.  CPUID spoofing via
-     * registry + NtQSI class 1 hook is sufficient for Vanguard.
+     * === KERNEL HOOKS — DISABLED FOR STABILITY TESTING ===
+     * Phase 6-14 disabled: boot BSOD (SYSTEM_THREAD_EXCEPTION 0xC0000005
+     * at ntoskrnl+0x25AB5F) even with VT-x removed. Narrowing down which
+     * hook/patch causes the crash. Registry-only spoofs (Phase 1-5) are
+     * safe and sufficient for initial Vanguard bypass testing.
+     *
+     * Re-enable one at a time to find the culprit:
+     *   Phase 6:  InstallDiskHook      — IoAttachDevice disk.sys
+     *   Phase 7:  InstallTbsHook       — IoAttachDevice TBS
+     *   Phase 8:  InstallTpmHook       — IoAttachDevice TPM
+     *   Phase 9:  InstallNdisHook      — IoAttachDevice NDIS
+     *   Phase 10: PatchSeSecureBootEnabled — ntoskrnl memory write
+     *   Phase 10b: PatchCiOptions      — ci.dll memory write
+     *   Phase 11: InstallNtQsiHook     — SSDT hook
+     *   Phase 12: ApplyForensicCleanup — file deletion
+     *   Phase 13: GenerateFakeTpmIds   — TPM key gen
+     *   Phase 14: VmxInit              — VT-x (broken, stays off)
      */
-    DbgPrint("[HWID] VT-x CPUID interception skipped (registry+NtQSI spoof active)\n");
-
-    DbgPrint("[HWID] All spoofs applied — v9 (13 phases, VT-x disabled)\n");
+    DbgPrint("[HWID] Phases 6-14 DISABLED — registry-only mode for stability test\n");
     return STATUS_SUCCESS;
 }
