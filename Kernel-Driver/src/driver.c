@@ -1835,10 +1835,36 @@ static void PatchCiOptions(void)
     }
     DbgPrint("[HWID] PatchCiOptions: ci.dll base=%p size=0x%X\n", ciBase, ciSize);
 
-    UNICODE_STRING ciInitName = RTL_CONSTANT_STRING(L"CiInitialize");
-    PUCHAR ciInit = (PUCHAR)MmGetSystemRoutineAddress(&ciInitName);
+    /* MmGetSystemRoutineAddress only works for ntoskrnl/hal, so parse
+       ci.dll's PE export directory to find CiInitialize ourselves. */
+    PUCHAR ciInit = NULL;
+    __try {
+        PIMAGE_DOS_HEADER dos = (PIMAGE_DOS_HEADER)ciBase;
+        if (dos->e_magic == IMAGE_DOS_SIGNATURE) {
+            PIMAGE_NT_HEADERS64 nt = (PIMAGE_NT_HEADERS64)((PUCHAR)ciBase + dos->e_lfanew);
+            if (nt->Signature == IMAGE_NT_SIGNATURE) {
+                ULONG expRva = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress;
+                ULONG expSz  = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].Size;
+                if (expRva && expSz) {
+                    PIMAGE_EXPORT_DIRECTORY exp = (PIMAGE_EXPORT_DIRECTORY)((PUCHAR)ciBase + expRva);
+                    PULONG names = (PULONG)((PUCHAR)ciBase + exp->AddressOfNames);
+                    PUSHORT ords  = (PUSHORT)((PUCHAR)ciBase + exp->AddressOfNameOrdinals);
+                    PULONG funcs = (PULONG)((PUCHAR)ciBase + exp->AddressOfFunctions);
+                    for (i = 0; i < exp->NumberOfNames; i++) {
+                        PCHAR nm = (PCHAR)((PUCHAR)ciBase + names[i]);
+                        if (strcmp(nm, "CiInitialize") == 0) {
+                            USHORT ord = ords[i];
+                            ciInit = (PUCHAR)ciBase + funcs[ord];
+                            DbgPrint("[HWID] PatchCiOptions: CiInitialize at %p (ordinal %u)\n", ciInit, ord);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    } __except(EXCEPTION_EXECUTE_HANDLER) {}
     if (!ciInit) {
-        DbgPrint("[HWID] PatchCiOptions: CiInitialize not exported\n");
+        DbgPrint("[HWID] PatchCiOptions: CiInitialize not found in ci.dll exports\n");
         return;
     }
 
