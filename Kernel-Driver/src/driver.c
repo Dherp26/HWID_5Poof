@@ -4383,7 +4383,8 @@ VOID DriverUnload(PDRIVER_OBJECT DriverObject)
 {
     UNREFERENCED_PARAMETER(DriverObject);
 
-    /* All hooks disabled — nothing to remove */
+    RemoveNtQsiHook();
+    RemoveDiskHook();
 
     if (g_OrigSmbios)  ExFreePoolWithTag(g_OrigSmbios, POOL_TAG);
     if (g_SpoofSmbios) ExFreePoolWithTag(g_SpoofSmbios, POOL_TAG);
@@ -4455,6 +4456,20 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
      *   Phase 13: GenerateFakeTpmIds   — TPM key gen
      *   Phase 14: VmxInit              — VT-x (broken, stays off)
      */
-    DbgPrint("[HWID] Phases 6-14 DISABLED — registry-only mode for stability test\n");
+    /* Phase 6: Disk IOCTL hook — intercept STORAGE_QUERY_PROPERTY */
+    st = InstallDiskHook();
+    if (NT_SUCCESS(st))
+        DbgPrint("[HWID] Disk IOCTL hook active\n");
+    else
+        DbgPrint("[HWID] Disk hook failed (0x%08X)\n", st);
+
+    /* Phase 11: NtQuerySystemInformation hook — raw SMBIOS + SecureBoot + ACPI */
+    st = InstallNtQsiHook();
+    if (NT_SUCCESS(st))
+        DbgPrint("[HWID] NtQSI hook active\n");
+    else
+        DbgPrint("[HWID] NtQSI hook failed (0x%08X)\n", st);
+
+    DbgPrint("[HWID] All spoofs applied — Phase 1-5 (registry) + 6 (disk) + 11 (NtQSI)\n");
     return STATUS_SUCCESS;
 }
