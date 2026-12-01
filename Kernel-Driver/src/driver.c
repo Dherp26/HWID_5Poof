@@ -1983,18 +1983,26 @@ static NTSTATUS NTAPI HookedNtQuerySystemInformation(
     ULONG SystemInformationLength,
     PULONG ReturnLength)
 {
-    PUCHAR thread = (PUCHAR)PsGetCurrentThread();
-    UCHAR savedMode = 0;
-    if (g_PreviousModeOffset) {
-        savedMode = thread[g_PreviousModeOffset];
-        thread[g_PreviousModeOffset] = KernelMode;
+    NTSTATUS st;
+
+    __try {
+        PUCHAR thread = (PUCHAR)PsGetCurrentThread();
+        UCHAR savedMode = 0;
+        if (g_PreviousModeOffset) {
+            savedMode = thread[g_PreviousModeOffset];
+            thread[g_PreviousModeOffset] = KernelMode;
+        }
+
+        st = g_OrigNtQsi(SystemInformationClass, SystemInformation,
+            SystemInformationLength, ReturnLength);
+
+        if (g_PreviousModeOffset)
+            thread[g_PreviousModeOffset] = savedMode;
+    } __except(EXCEPTION_EXECUTE_HANDLER) {
+        DbgPrint("[HWID] NtQSI hook: exception calling original (class %u)\n",
+                 SystemInformationClass);
+        return GetExceptionCode();
     }
-
-    NTSTATUS st = g_OrigNtQsi(SystemInformationClass, SystemInformation,
-        SystemInformationLength, ReturnLength);
-
-    if (g_PreviousModeOffset)
-        thread[g_PreviousModeOffset] = savedMode;
 
     /* Class 1: SystemProcessorInformation — spoof CPUID signature */
     if (NT_SUCCESS(st) &&
@@ -2203,15 +2211,28 @@ static NTSTATUS InstallNtQsiHook(void)
         return STATUS_NOT_FOUND;
     }
 
+    if ((PVOID)g_OrigNtQsi == g_NtQsiAddr) {
+        DbgPrint("[HWID] WARN: NtQSI == ZwQSI (same address), aborting hook to avoid recursion\n");
+        g_OrigNtQsi = NULL;
+        return STATUS_NOT_SUPPORTED;
+    }
+
     g_PreviousModeOffset = FindPreviousModeOffset();
 
-    DbgPrint("[HWID] NtQuerySystemInformation @ %p (direct call, PrevMode offset=0x%X)\n",
-             g_OrigNtQsi, g_PreviousModeOffset);
+    DbgPrint("[HWID] ZwQSI @ %p, NtQSI @ %p, PrevMode offset=0x%X\n",
+             g_NtQsiAddr, g_OrigNtQsi, g_PreviousModeOffset);
 
     PMDL mdl = IoAllocateMdl(g_NtQsiAddr, g_NtQsiHookSize, FALSE, FALSE, NULL);
     if (!mdl) return STATUS_INSUFFICIENT_RESOURCES;
 
-    MmProbeAndLockPages(mdl, KernelMode, IoWriteAccess);
+    __try {
+        MmProbeAndLockPages(mdl, KernelMode, IoWriteAccess);
+    } __except(EXCEPTION_EXECUTE_HANDLER) {
+        DbgPrint("[HWID] FAILED: MmProbeAndLockPages — HVCI may be active\n");
+        IoFreeMdl(mdl);
+        return STATUS_ACCESS_DENIED;
+    }
+
     PVOID mapped = MmMapLockedPagesSpecifyCache(mdl, KernelMode,
         MmNonCached, NULL, FALSE, NormalPagePriority);
 
@@ -2223,17 +2244,21 @@ static NTSTATUS InstallNtQsiHook(void)
         hook[10] = 0xFF;
         hook[11] = 0xE0;
 
-        RtlCopyMemory(mapped, hook, 12);
-        if (g_NtQsiHookSize > 12) {
-            PUCHAR pad = (PUCHAR)mapped + 12;
-            ULONG i;
-            for (i = 0; i < g_NtQsiHookSize - 12; i++)
-                pad[i] = 0x90; /* NOP padding */
+        __try {
+            RtlCopyMemory(mapped, hook, 12);
+            if (g_NtQsiHookSize > 12) {
+                PUCHAR pad = (PUCHAR)mapped + 12;
+                ULONG i;
+                for (i = 0; i < g_NtQsiHookSize - 12; i++)
+                    pad[i] = 0x90;
+            }
+            g_NtQsiHooked = TRUE;
+            DbgPrint("[HWID] ZwQuerySystemInformation hooked OK (hookSize=%u)\n", g_NtQsiHookSize);
+        } __except(EXCEPTION_EXECUTE_HANDLER) {
+            DbgPrint("[HWID] FAILED: write to ZwQSI code — HVCI blocking code modification\n");
         }
 
         MmUnmapLockedPages(mapped, mdl);
-        g_NtQsiHooked = TRUE;
-        DbgPrint("[HWID] ZwQuerySystemInformation hooked (hookSize=%u)\n", g_NtQsiHookSize);
     }
 
     MmUnlockPages(mdl);
