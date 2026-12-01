@@ -316,7 +316,6 @@ static UCHAR   g_NtQsiOrigBytes[32];
 static ULONG   g_NtQsiHookSize = 12;
 static PVOID   g_NtQsiAddr = NULL;
 static BOOLEAN g_NtQsiHooked = FALSE;
-static ULONG   g_PreviousModeOffset = 0;
 
 /* PCR7 fake digest: SHA-256 of SecureBoot=1 event chain */
 static const UINT8 g_FakePcr7Digest[32] = {
@@ -1954,28 +1953,7 @@ typedef NTSTATUS (NTAPI *PFN_NTQUERYSYSTEMINFORMATION)(
     PULONG ReturnLength);
 
 static PFN_NTQUERYSYSTEMINFORMATION g_OrigNtQsi = NULL;
-
-static ULONG FindPreviousModeOffset(void)
-{
-    PETHREAD thread = PsGetCurrentThread();
-    KPROCESSOR_MODE mode = ExGetPreviousMode();
-    PUCHAR p = (PUCHAR)thread;
-    ULONG i;
-    for (i = 0x200; i < 0x280; i++) {
-        if (p[i] == mode) {
-            UCHAR saved = p[i];
-            p[i] = (mode == KernelMode) ? UserMode : KernelMode;
-            if (ExGetPreviousMode() != mode) {
-                p[i] = saved;
-                DbgPrint("[HWID] PreviousMode offset = 0x%X\n", i);
-                return i;
-            }
-            p[i] = saved;
-        }
-    }
-    DbgPrint("[HWID] WARN: PreviousMode offset not found, hook may crash on user-thread calls\n");
-    return 0;
-}
+static PVOID g_Trampoline = NULL;
 
 static NTSTATUS NTAPI HookedNtQuerySystemInformation(
     ULONG SystemInformationClass,
@@ -1986,18 +1964,8 @@ static NTSTATUS NTAPI HookedNtQuerySystemInformation(
     NTSTATUS st;
 
     __try {
-        PUCHAR thread = (PUCHAR)PsGetCurrentThread();
-        UCHAR savedMode = 0;
-        if (g_PreviousModeOffset) {
-            savedMode = thread[g_PreviousModeOffset];
-            thread[g_PreviousModeOffset] = KernelMode;
-        }
-
         st = g_OrigNtQsi(SystemInformationClass, SystemInformation,
             SystemInformationLength, ReturnLength);
-
-        if (g_PreviousModeOffset)
-            thread[g_PreviousModeOffset] = savedMode;
     } __except(EXCEPTION_EXECUTE_HANDLER) {
         DbgPrint("[HWID] NtQSI hook: exception calling original (class %u)\n",
                  SystemInformationClass);
@@ -2200,27 +2168,28 @@ static NTSTATUS InstallNtQsiHook(void)
     RtlCopyMemory(g_NtQsiOrigBytes, g_NtQsiAddr, g_NtQsiHookSize);
 
     /*
-     * Call the Nt export directly instead of a pool trampoline.
-     * We set PreviousMode=KernelMode in the hook to emulate the
-     * syscall transition that the Zw stub normally performs.
+     * Build a trampoline in executable pool: original Zw stub bytes +
+     * jmp back to ZwQSI+hookSize. This preserves the syscall path so
+     * PreviousMode and trap frame are set up correctly by the kernel.
      */
-    UNICODE_STRING ntName = RTL_CONSTANT_STRING(L"NtQuerySystemInformation");
-    g_OrigNtQsi = (PFN_NTQUERYSYSTEMINFORMATION)MmGetSystemRoutineAddress(&ntName);
-    if (!g_OrigNtQsi) {
-        DbgPrint("[HWID] Cannot find NtQuerySystemInformation export\n");
-        return STATUS_NOT_FOUND;
+    g_Trampoline = ExAllocatePoolWithTag(NonPagedPoolExecute,
+        g_NtQsiHookSize + 12, POOL_TAG);
+    if (!g_Trampoline) {
+        DbgPrint("[HWID] Cannot allocate trampoline pool\n");
+        return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    if ((PVOID)g_OrigNtQsi == g_NtQsiAddr) {
-        DbgPrint("[HWID] WARN: NtQSI == ZwQSI (same address), aborting hook to avoid recursion\n");
-        g_OrigNtQsi = NULL;
-        return STATUS_NOT_SUPPORTED;
+    RtlCopyMemory(g_Trampoline, g_NtQsiOrigBytes, g_NtQsiHookSize);
+    {
+        PUCHAR jmp = (PUCHAR)g_Trampoline + g_NtQsiHookSize;
+        jmp[0] = 0x48; jmp[1] = 0xB8;
+        *(UINT64*)(jmp + 2) = (UINT64)((PUCHAR)g_NtQsiAddr + g_NtQsiHookSize);
+        jmp[10] = 0xFF; jmp[11] = 0xE0;
     }
+    g_OrigNtQsi = (PFN_NTQUERYSYSTEMINFORMATION)g_Trampoline;
 
-    g_PreviousModeOffset = FindPreviousModeOffset();
-
-    DbgPrint("[HWID] ZwQSI @ %p, NtQSI @ %p, PrevMode offset=0x%X\n",
-             g_NtQsiAddr, g_OrigNtQsi, g_PreviousModeOffset);
+    DbgPrint("[HWID] ZwQSI @ %p, trampoline @ %p (hookSize=%u)\n",
+             g_NtQsiAddr, g_Trampoline, g_NtQsiHookSize);
 
     PMDL mdl = IoAllocateMdl(g_NtQsiAddr, g_NtQsiHookSize, FALSE, FALSE, NULL);
     if (!mdl) return STATUS_INSUFFICIENT_RESOURCES;
@@ -2289,6 +2258,13 @@ static void RemoveNtQsiHook(void)
     }
 
     g_NtQsiHooked = FALSE;
+
+    if (g_Trampoline) {
+        ExFreePoolWithTag(g_Trampoline, POOL_TAG);
+        g_Trampoline = NULL;
+    }
+    g_OrigNtQsi = NULL;
+
     DbgPrint("[HWID] ZwQuerySystemInformation hook removed\n");
 }
 
