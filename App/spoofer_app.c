@@ -1086,6 +1086,56 @@ static BOOL SvcCreateBootDriver(LPCWSTR driverPath, LPCWSTR serviceName)
 
 static DWORD g_ProbesDoneFor = 0xFFFF;
 
+static BOOL DisableHVCI(void)
+{
+    HKEY hk; DWORD zero = 0;
+    BOOL changed = FALSE;
+
+    /* 1. Registry: disable HVCI scenario */
+    if (RegCreateKeyExW(HKEY_LOCAL_MACHINE,
+            L"SYSTEM\\CurrentControlSet\\Control\\DeviceGuard\\Scenarios\\HypervisorEnforcedCodeIntegrity",
+            0, NULL, 0, KEY_SET_VALUE, NULL, &hk, NULL) == ERROR_SUCCESS) {
+        if (RegSetValueExW(hk, L"Enabled", 0, REG_DWORD, (LPBYTE)&zero, sizeof(zero)) == ERROR_SUCCESS) {
+            LogOk(L"HVCI disabled via registry (Enabled=0)");
+            changed = TRUE;
+        } else {
+            LogFail(L"Failed to set HVCI Enabled=0 (err=%d)", GetLastError());
+        }
+        RegCloseKey(hk);
+    }
+
+    /* 2. Registry: disable VBS */
+    if (RegCreateKeyExW(HKEY_LOCAL_MACHINE,
+            L"SYSTEM\\CurrentControlSet\\Control\\DeviceGuard",
+            0, NULL, 0, KEY_SET_VALUE, NULL, &hk, NULL) == ERROR_SUCCESS) {
+        if (RegSetValueExW(hk, L"EnableVirtualizationBasedSecurity", 0, REG_DWORD, (LPBYTE)&zero, sizeof(zero)) == ERROR_SUCCESS)
+            LogOk(L"VBS disabled via registry");
+        RegCloseKey(hk);
+    }
+
+    /* 3. bcdedit: disable hypervisor launch (takes effect next boot) */
+    {
+        STARTUPINFOW si = { sizeof(si) };
+        PROCESS_INFORMATION pi;
+        WCHAR cmd[] = L"bcdedit /set hypervisorlaunchtype off";
+        si.dwFlags = STARTF_USESHOWWINDOW;
+        si.wShowWindow = SW_HIDE;
+        if (CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+            WaitForSingleObject(pi.hProcess, 5000);
+            DWORD exitCode = 0;
+            GetExitCodeProcess(pi.hProcess, &exitCode);
+            CloseHandle(pi.hProcess);
+            CloseHandle(pi.hThread);
+            if (exitCode == 0)
+                LogOk(L"bcdedit hypervisorlaunchtype=off (berlaku setelah reboot)");
+            else
+                LogInfo(L"bcdedit hypervisorlaunchtype exit=%d (Secure Boot mungkin memblokir)", exitCode);
+        }
+    }
+
+    return changed;
+}
+
 static void CheckHVCIStatus(void)
 {
     HKEY hk; DWORD val=0, sz=sizeof(val);
@@ -3075,8 +3125,10 @@ static DWORD WINAPI ThreadPermanentSpoof(LPVOID lpParam)
     } __except(EXCEPTION_EXECUTE_HANDLER) {
         LogFail(L"CRASH at [2/9] Config (0x%08X)", GetExceptionCode()); return 1; }
 
-    LogInfo(L"[3/9] Boot driver install...");
+    LogInfo(L"[3/9] Disabling HVCI + Boot driver install...");
     __try {
+    DisableHVCI();
+
     HRSRC hTest = FindResourceW(g_hInst, MAKEINTRESOURCE(IDR_SPOOFER_SYS), RT_RCDATA);
     if (hTest) {
         LogInfo(L"Embedded driver detected — extracting...");
@@ -3085,6 +3137,7 @@ static DWORD WINAPI ThreadPermanentSpoof(LPVOID lpParam)
         WCHAR spooferPath[MAX_PATH];
         swprintf_s(spooferPath, MAX_PATH, L"%shwid_spoofer.sys", tmpDir);
 
+        DeleteFileW(spooferPath);
         if (ExtractResource(IDR_SPOOFER_SYS, spooferPath)) {
             LogInfo(L"[3/9] Trying DBUtil DSE bypass for boot driver...");
             if (!TryBYOVDDSEInstall(spooferPath, L"hwidsvc", L"hwidsvc.sys")) {
