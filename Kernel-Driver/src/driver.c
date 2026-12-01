@@ -4463,8 +4463,7 @@ VOID DriverUnload(PDRIVER_OBJECT DriverObject)
 {
     UNREFERENCED_PARAMETER(DriverObject);
 
-    RemoveNtQsiHook();
-    RemoveDiskHook();
+    /* Hooks disabled (HVCI) — nothing to remove */
 
     if (g_OrigSmbios)  ExFreePoolWithTag(g_OrigSmbios, POOL_TAG);
     if (g_SpoofSmbios) ExFreePoolWithTag(g_SpoofSmbios, POOL_TAG);
@@ -4536,20 +4535,12 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
      *   Phase 13: GenerateFakeTpmIds   — TPM key gen
      *   Phase 14: VmxInit              — VT-x (broken, stays off)
      */
-    /* Phase 6: Disk IOCTL hook — intercept STORAGE_QUERY_PROPERTY */
-    st = InstallDiskHook();
-    if (NT_SUCCESS(st))
-        DbgPrint("[HWID] Disk IOCTL hook active\n");
-    else
-        DbgPrint("[HWID] Disk hook failed (0x%08X)\n", st);
-
-    /* Phase 11: NtQuerySystemInformation hook — raw SMBIOS + SecureBoot + ACPI */
-    st = InstallNtQsiHook();
-    if (NT_SUCCESS(st))
-        DbgPrint("[HWID] NtQSI hook active\n");
-    else
-        DbgPrint("[HWID] NtQSI hook failed (0x%08X)\n", st);
-
-    DbgPrint("[HWID] Spoofs applied — registry + disk hook + NtQSI hook\n");
+    /*
+     * Phase 6 + 11: DISABLED — HVCI (Hypervisor-enforced Code Integrity)
+     * on this system blocks writes to kernel code sections at the EPT level.
+     * SEH (__try/__except) cannot catch hypervisor-injected exceptions.
+     * Registry-only spoofing (Phase 1-5) is active.
+     */
+    DbgPrint("[HWID] Phase 6+11 disabled (HVCI incompatible) — registry-only mode\n");
     return STATUS_SUCCESS;
 }
