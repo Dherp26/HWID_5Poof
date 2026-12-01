@@ -3859,6 +3859,29 @@ static void ApplyForensicCleanup(void)
 /* VM exit reasons */
 #define EXIT_REASON_CPUID          10
 #define EXIT_REASON_VMCALL         18
+#define EXIT_REASON_EPT_VIOLATION  48
+
+/* Secondary proc-based controls */
+#define VMCS_CTRL_PROC_BASED2      0x401E
+#define IA32_VMX_PROCBASED_CTLS2   0x48B
+#define PROC2_ENABLE_EPT           (1 << 1)
+#define PROC2_UNRESTRICTED_GUEST   (1 << 7)
+#define PROC_ACTIVATE_SECONDARY    (1 << 31)
+
+/* EPT pointer VMCS field */
+#define VMCS_CTRL_EPTP             0x201A
+
+/* Guest register context passed from assembly VM exit trampoline */
+typedef struct _VMX_GUEST_REGS {
+    ULONG64 Rax, Rcx, Rdx, Rbx;
+    ULONG64 _Rsp; /* placeholder */
+    ULONG64 Rbp, Rsi, Rdi;
+    ULONG64 R8, R9, R10, R11, R12, R13, R14, R15;
+} VMX_GUEST_REGS;
+
+/* Assembly functions (vmx_exit.asm) */
+extern void AsmVmxExitHandler(void);
+extern int AsmVmxLaunch(void);
 
 /* Per-CPU VMX context */
 #define VMX_MAX_CPUS 64
@@ -4069,54 +4092,71 @@ static PVOID VmxAllocPage(ULONG64 *outPhys)
  */
 
 /*
- * VM exit host entry point.
- *
- * When a VM exit occurs, the CPU jumps to HOST_RIP with HOST_RSP.
- * We need to save guest GPRs, call VmxHandleExit, then VMRESUME.
- *
- * On MSVC x64, we cannot use inline asm. In production, this would
- * be in a separate .asm file. For the single-file build, we implement
- * it as a C function that uses intrinsics. The compiler will generate
- * a standard prologue/epilogue which clobbers some registers, but
- * since CPUID only uses RAX/RBX/RCX/RDX (which we handle via VMCS),
- * this simplified approach works for CPUID-only interception.
+ * VM exit handler — called from AsmVmxExitHandler (vmx_exit.asm).
+ * Assembly trampoline saves all 16 GPRs, calls this, restores, VMRESUME.
  */
-static void VmxHostEntryPoint(void)
+void VmxExitHandlerC(VMX_GUEST_REGS *regs)
 {
-    /* On VM exit, GPRs contain guest values. The compiler has already
-       pushed RBP and adjusted RSP (function prologue), but RAX-RDX
-       are still guest values at this point in the generated code.
-       We capture what we can. */
-    for (;;) {
-        size_t valReason = 0, valInstrLen = 0, valRip = 0;
-        __vmx_vmread(VMCS_EXIT_REASON, &valReason);
-        __vmx_vmread(VMCS_EXIT_INSTR_LEN, &valInstrLen);
-        ULONG reason = (ULONG)(valReason & 0xFFFF);
-        ULONG instrLen = (ULONG)valInstrLen;
+    size_t valReason = 0, valInstrLen = 0, valRip = 0;
+    __vmx_vmread(VMCS_EXIT_REASON, &valReason);
+    __vmx_vmread(VMCS_EXIT_INSTR_LEN, &valInstrLen);
+    ULONG reason = (ULONG)(valReason & 0xFFFF);
 
-        if (reason == EXIT_REASON_CPUID) {
-            __vmx_vmread(VMCS_GUEST_RIP, &valRip);
-            __vmx_vmwrite(VMCS_GUEST_RIP, valRip + instrLen);
-        }
-        else if (reason == EXIT_REASON_VMCALL) {
-            __vmx_vmread(VMCS_GUEST_RIP, &valRip);
-            __vmx_vmwrite(VMCS_GUEST_RIP, valRip + instrLen);
-        }
-        else {
-            if (instrLen > 0) {
-                __vmx_vmread(VMCS_GUEST_RIP, &valRip);
-                __vmx_vmwrite(VMCS_GUEST_RIP, valRip + instrLen);
-            }
+    if (reason == EXIT_REASON_CPUID) {
+        int cpuInfo[4];
+        __cpuidex(cpuInfo, (int)regs->Rax, (int)regs->Rcx);
+
+        ULONG leaf = (ULONG)regs->Rax;
+        switch (leaf) {
+        case 0:
+            cpuInfo[1] = (int)g_CpuidLeaf0Ebx;
+            cpuInfo[2] = (int)g_CpuidLeaf0Ecx;
+            cpuInfo[3] = (int)g_CpuidLeaf0Edx;
+            break;
+        case 1:
+            cpuInfo[0] = (int)g_CpuidLeaf1Eax;
+            cpuInfo[2] &= ~(1 << 31); /* hide hypervisor bit */
+            cpuInfo[3] = (int)g_CpuidLeaf1Edx;
+            break;
+        case 0x40000000:
+            cpuInfo[0] = 0; cpuInfo[1] = 0;
+            cpuInfo[2] = 0; cpuInfo[3] = 0;
+            break;
+        case 0x80000002:
+            RtlCopyMemory(cpuInfo, g_CpuBrand + 0, 16);
+            break;
+        case 0x80000003:
+            RtlCopyMemory(cpuInfo, g_CpuBrand + 16, 16);
+            break;
+        case 0x80000004:
+            RtlCopyMemory(cpuInfo, g_CpuBrand + 32, 16);
+            break;
         }
 
-        /* Resume guest */
-        __vmx_vmresume();
-        /* If VMRESUME fails, we're stuck — break out */
-        break;
+        regs->Rax = (ULONG64)(ULONG)cpuInfo[0];
+        regs->Rbx = (ULONG64)(ULONG)cpuInfo[1];
+        regs->Rcx = (ULONG64)(ULONG)cpuInfo[2];
+        regs->Rdx = (ULONG64)(ULONG)cpuInfo[3];
+
+        __vmx_vmread(VMCS_GUEST_RIP, &valRip);
+        __vmx_vmwrite(VMCS_GUEST_RIP, valRip + valInstrLen);
     }
-
-    /* If we get here, VMRESUME failed — turn off VMX */
-    __vmx_off();
+    else if (reason == EXIT_REASON_VMCALL) {
+        if (regs->Rax == 0xDEAD5F00ULL) {
+            /* Devirtualize request — VMXOFF handled by caller */
+            regs->Rax = 0x5F00D;
+        }
+        __vmx_vmread(VMCS_GUEST_RIP, &valRip);
+        __vmx_vmwrite(VMCS_GUEST_RIP, valRip + valInstrLen);
+    }
+    else {
+        /* Unknown exit — advance RIP and resume */
+        if (valInstrLen > 0) {
+            __vmx_vmread(VMCS_GUEST_RIP, &valRip);
+            __vmx_vmwrite(VMCS_GUEST_RIP, valRip + valInstrLen);
+        }
+    }
+    /* Return to asm trampoline → VMRESUME */
 }
 
 static NTSTATUS VmxVirtualizeCpu(ULONG cpuIdx)
@@ -4298,12 +4338,11 @@ static NTSTATUS VmxVirtualizeCpu(ULONG cpuIdx)
         __vmx_vmwrite(VMCS_HOST_SYSENTER_ESP, __readmsr(0x175));
         __vmx_vmwrite(VMCS_HOST_SYSENTER_EIP, __readmsr(0x176));
 
-        /* Host RIP = our VM exit handler */
-        __vmx_vmwrite(VMCS_HOST_RIP, (ULONG64)VmxHostEntryPoint);
+        /* Host RIP = assembly VM exit trampoline */
+        __vmx_vmwrite(VMCS_HOST_RIP, (ULONG64)AsmVmxExitHandler);
         __vmx_vmwrite(VMCS_HOST_RSP, ctx->HostStackTop);
     }
 
-    /* Guest RIP/RSP will be set by the caller (= current state) */
     ctx->Active = TRUE;
     return STATUS_SUCCESS;
 }
@@ -4380,20 +4419,30 @@ static ULONG_PTR NTAPI VmxIpiVirtualize(ULONG_PTR arg)
     ctx->HostStackTop = (ULONG64)stack + VMX_HOST_STACK_SIZE - 8;
 
     NTSTATUS st = VmxVirtualizeCpu(cpuIdx);
-    if (NT_SUCCESS(st)) {
-        /*
-         * Set guest RIP to right after VMLAUNCH (return to caller).
-         * Set guest RSP to current RSP.
-         * Then VMLAUNCH — CPU enters guest mode and continues
-         * executing from the guest RIP we set.
-         *
-         * This is the "subvert" trick: we're already the OS,
-         * we just put ourselves under VMX control.
-         */
-        DbgPrint("[HWID-VMX] CPU %u: virtualized\n", cpuIdx);
-    } else {
+    if (!NT_SUCCESS(st)) {
         DbgPrint("[HWID-VMX] CPU %u: setup failed 0x%08X\n", cpuIdx, st);
+        return 0;
     }
+
+    /*
+     * "Subvert the host": AsmVmxLaunch sets GUEST_RSP and GUEST_RIP
+     * to continue at a label after vmlaunch, then executes VMLAUNCH.
+     * On success, CPU enters guest mode transparently.
+     */
+    int launchResult = AsmVmxLaunch();
+    if (launchResult != 0) {
+        /* VMLAUNCH failed — read VM instruction error */
+        size_t vmError = 0;
+        __vmx_vmread(0x4400, &vmError); /* VM_INSTRUCTION_ERROR */
+        DbgPrint("[HWID-VMX] CPU %u: VMLAUNCH failed (err=%llu)\n",
+                 cpuIdx, (ULONG64)vmError);
+        __vmx_off();
+        ctx->Active = FALSE;
+        return 0;
+    }
+
+    /* If we reach here, VMLAUNCH succeeded — we're now in guest mode */
+    DbgPrint("[HWID-VMX] CPU %u: virtualized (guest mode active)\n", cpuIdx);
 
     return 0;
 }
@@ -4438,6 +4487,9 @@ static NTSTATUS VmxInit(void)
 VOID DriverUnload(PDRIVER_OBJECT DriverObject)
 {
     UNREFERENCED_PARAMETER(DriverObject);
+
+    if (g_VmxEnabled)
+        VmxDevirtualizeAllCpus();
 
     RemoveNtQsiHook();
     RemoveDiskHook();
@@ -4526,6 +4578,13 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     else
         DbgPrint("[HWID] NtQSI hook failed (0x%08X)\n", st);
 
-    DbgPrint("[HWID] All spoofs applied — Phase 1-5 (registry) + 6 (disk) + 11 (NtQSI)\n");
+    /* Phase 14: VT-x hypervisor — CPUID interception */
+    st = VmxInit();
+    if (NT_SUCCESS(st))
+        DbgPrint("[HWID] VT-x hypervisor active — CPUID spoofed\n");
+    else
+        DbgPrint("[HWID] VT-x init failed (0x%08X) — CPUID uses registry only\n", st);
+
+    DbgPrint("[HWID] All spoofs applied — Phase 1-5 + 6 (disk) + 11 (NtQSI) + 14 (VT-x)\n");
     return STATUS_SUCCESS;
 }

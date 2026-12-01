@@ -70,10 +70,14 @@ jobs:
             /c src\driver.c
           if ($LASTEXITCODE -ne 0) { exit 1 }
 
+          Write-Host "Assembling VMX exit handler..."
+          & ml64.exe /nologo /c /Fo"build\vmx_exit.obj" src\vmx_exit.asm
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
           & link.exe /DRIVER /SUBSYSTEM:NATIVE /ENTRY:DriverEntry `
             "/LIBPATH:$libKm" `
             /DEBUG /PDB:"build\hwid_spoofer.pdb" `
-            build\driver.obj `
+            build\driver.obj build\vmx_exit.obj `
             ntoskrnl.lib hal.lib wdmsec.lib ntstrsafe.lib BufferOverflowFastFailK.lib `
             /OUT:build\hwid_spoofer.sys
           if ($LASTEXITCODE -ne 0) { exit 1 }

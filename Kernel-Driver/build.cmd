@@ -32,7 +32,7 @@ if not exist "%INC_KM%\ntddk.h" (
 
 :: ========== Build Driver (.sys) ==========
 echo.
-echo [BUILD] Compiling driver...
+echo [BUILD] Compiling driver (C)...
 cl.exe /kernel /D_AMD64_ /DAMD64 /D_WIN64 /DNTDDI_VERSION=0x0A000007 ^
     /GS- /Gy /Gz /W3 /WX- /Zi /O2 ^
     /I"%INC_KM%" /I"%INC_KM_CRT%" /I"%INC_SHARED%" ^
@@ -44,11 +44,19 @@ if %errorlevel% neq 0 (
     exit /b 1
 )
 
+echo [BUILD] Assembling VMX exit handler (ASM)...
+ml64.exe /nologo /c /Fo"build\vmx_exit.obj" src\vmx_exit.asm
+
+if %errorlevel% neq 0 (
+    echo [ERROR] ASM compilation failed
+    exit /b 1
+)
+
 echo [BUILD] Linking driver...
 link.exe /DRIVER /SUBSYSTEM:NATIVE /ENTRY:DriverEntry ^
     /LIBPATH:"%LIB_KM%" ^
     /DEBUG /PDB:"build\hwid_spoofer.pdb" ^
-    build\driver.obj ^
+    build\driver.obj build\vmx_exit.obj ^
     ntoskrnl.lib hal.lib wdmsec.lib ntstrsafe.lib BufferOverflowFastFailK.lib ^
     /OUT:build\hwid_spoofer.sys
 
