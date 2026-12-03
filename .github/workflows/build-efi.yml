@@ -16,10 +16,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install gnu-efi
+      - name: Install gnu-efi and mingw
         run: |
           sudo apt-get update
-          sudo apt-get install -y gnu-efi
+          sudo apt-get install -y gnu-efi gcc-mingw-w64-x86-64
 
       - name: Find gnu-efi paths
         id: paths
@@ -98,9 +98,21 @@ jobs:
 
           echo "loader.efi: $(stat -c%s build/loader.efi) bytes"
 
+          # === mcupdate DLLs (Baton Drop payload) ===
+          echo ""
+          echo "=== Building mcupdate DLLs (Baton Drop) ==="
+          x86_64-w64-mingw32-gcc -shared -nostdlib -nodefaultlibs \
+            -e _DllMainCRTStartup -o build/mcupdate_GenuineIntel.dll \
+            -Wl,--subsystem,native \
+            src/mcupdate.c
+
+          cp build/mcupdate_GenuineIntel.dll build/mcupdate_AuthenticAMD.dll
+
+          echo "mcupdate_GenuineIntel.dll: $(stat -c%s build/mcupdate_GenuineIntel.dll) bytes"
+
           echo ""
           echo "=== Build results ==="
-          ls -lh build/*.efi
+          ls -lh build/*.efi build/*.dll
 
       - name: Verify manufacturer fix
         working-directory: EFI-Spoofer
@@ -123,11 +135,26 @@ jobs:
           mkdir -p release
           cp build/hwid_rt.efi release/
           cp build/loader.efi release/
+          cp build/mcupdate_GenuineIntel.dll release/
+          cp build/mcupdate_AuthenticAMD.dll release/
 
           cp ../USB-SecureBoot/PreLoader.efi release/ 2>/dev/null || true
           cp ../USB-SecureBoot/HashTool.efi release/ 2>/dev/null || true
 
-          cd release && zip ../efi-spoofer.zip *.efi
+          # Copy batondrop files
+          cp ../EFI-Spoofer/batondrop/bootmgfw_vuln.efi release/ 2>/dev/null || true
+          cp ../EFI-Spoofer/batondrop/hvloader_vuln.efi release/ 2>/dev/null || true
+          cp ../EFI-Spoofer/batondrop/bcd_stage1 release/ 2>/dev/null || true
+          cp ../EFI-Spoofer/batondrop/bcd_stage2 release/ 2>/dev/null || true
+
+          # Copy setup scripts
+          cp ../USB-SecureBoot/SETUP-BATONDROP.bat release/ 2>/dev/null || true
+          cp ../USB-SecureBoot/SETUP-AUTO.bat release/ 2>/dev/null || true
+          cp ../USB-SecureBoot/REBOOT-TO-USB.bat release/ 2>/dev/null || true
+          cp ../USB-SecureBoot/CHECK-SPOOF.bat release/ 2>/dev/null || true
+          cp ../USB-SecureBoot/CHECK-HWID.bat release/ 2>/dev/null || true
+
+          cd release && zip ../efi-spoofer.zip *
           echo "=== Release contents ==="
           ls -lh *.efi
 
@@ -141,19 +168,24 @@ jobs:
 
             Commit: ${{ github.sha }}
 
-            **Files:**
-            - `hwid_rt.efi` — EFI Runtime Driver (SMBIOS manufacturer KEPT as LENOVO)
-            - `loader.efi` — Boot loader (loads hwid_rt.efi, chains Windows)
-            - `PreLoader.efi` — Microsoft-signed shim (for SecureBoot)
-            - `HashTool.efi` — Hash enrollment tool
+            **Method A: Baton Drop (Secure Boot ON, no keypress)**
+            - `bootmgfw_vuln.efi` — Vulnerable Windows Boot Manager (MS-signed)
+            - `hvloader_vuln.efi` — Vulnerable hvloader (MS-signed)
+            - `mcupdate_GenuineIntel.dll` — Custom payload (loads hwid_rt.efi)
+            - `hwid_rt.efi` — EFI Runtime Driver
+            - `bcd_stage1/2` — Boot configuration
+            - Run `SETUP-BATONDROP.bat` to auto-setup USB
 
-            **USB Setup:**
-            ```
-            EFI/BOOT/BOOTX64.EFI   ← PreLoader.efi (rename)
-            EFI/BOOT/loader.efi
-            EFI/BOOT/hwid_rt.efi
-            EFI/BOOT/HashTool.efi
-            ```
+            **Method B: PreLoader (Secure Boot OFF + spoof)**
+            - `PreLoader.efi` — Microsoft-signed shim
+            - `loader.efi` — Boot loader
+            - `hwid_rt.efi` — EFI Runtime Driver
+            - `HashTool.efi` — Hash enrollment (first boot only)
+            - Run `SETUP-AUTO.bat` to auto-setup USB
+
+            **What gets spoofed:**
+            SMBIOS serials (LENOVO kept), UUID, NIC MAC, TPM, WBCL log,
+            EFI variables, SecureBoot=ON hook, kernel DSE+dispatch hooks
           files: |
             EFI-Spoofer/efi-spoofer.zip
           draft: false
