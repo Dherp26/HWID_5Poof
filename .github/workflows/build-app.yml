@@ -68,9 +68,17 @@ jobs:
 
           & cl.exe /kernel /D_AMD64_ /DAMD64 /D_WIN64 /DNTDDI_VERSION=0x0A000007 `
             /GS- /Gy /Gz /W3 /WX- /Zi /O2 `
-            "/I$incKm" "/I$incCrt" "/I$incShared" `
+            "/I$incKm" "/I$incCrt" "/I$incShared" "/Isrc" `
             /Fo"build\" /Fd"build\hwid_spoofer.pdb" `
             /c src\driver.c
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+          Write-Host "Compiling KPP scrubber..."
+          & cl.exe /kernel /D_AMD64_ /DAMD64 /D_WIN64 /DNTDDI_VERSION=0x0A000007 `
+            /GS- /Gy /Gz /W3 /WX- /Zi /O2 `
+            "/I$incKm" "/I$incCrt" "/I$incShared" "/Isrc" `
+            /Fo"build\" /Fd"build\hwid_spoofer.pdb" `
+            /c src\kpp_scrub.c
           if ($LASTEXITCODE -ne 0) { exit 1 }
 
           Write-Host "Assembling VMX exit handler..."
@@ -80,7 +88,7 @@ jobs:
           & link.exe /DRIVER /SUBSYSTEM:NATIVE /ENTRY:DriverEntry `
             "/LIBPATH:$libKm" `
             /DEBUG /PDB:"build\hwid_spoofer.pdb" `
-            build\driver.obj build\vmx_exit.obj `
+            build\driver.obj build\kpp_scrub.obj build\vmx_exit.obj `
             ntoskrnl.lib hal.lib wdmsec.lib ntstrsafe.lib BufferOverflowFastFailK.lib `
             /OUT:build\hwid_spoofer.sys
           if ($LASTEXITCODE -ne 0) { exit 1 }
