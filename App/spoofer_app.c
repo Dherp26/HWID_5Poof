@@ -2905,74 +2905,55 @@ static BOOL TryBYOVDDSEInstall(LPCWSTR bootDriverSrc, LPCWSTR svcName, LPCWSTR d
     WCHAR tmpDir[MAX_PATH];
     GetTempDriverDir(tmpDir, MAX_PATH);
 
-    /* Try drivers in priority order:
-     * 1. Realtek rtkio (PhysMap — works with Secure Boot ON, not on MS blocklist)
-     * 2. Intel NAL sawaf64e (KVA read/write — good compatibility)
-     * 3. CE dbk64 (KVA — HVCI TRUE sample)
-     * 4. Dell dbutil (KVA — HVCI FALSE fallback)
-     * Carbon spoofer uses rtkio + sawaf as primary — same approach here. */
-    BOOL driverLoaded = FALSE;
-    LPCWSTR activeLabel = NULL;
+    /* Try each driver: load → find modules → DSE bypass → install boot driver.
+     * If DSE fails (e.g. RTKIO DTB scan fails), unload and try next driver.
+     * Carbon uses rtkio + sawaf as primary — same order here. */
+    struct {
+        LPCWSTR fileName; LPCWSTR svcName; LPCWSTR devName;
+        VULN_DRIVER_TYPE type; int resId;
+        BOOL (*testFn)(void); LPCWSTR label;
+    } drivers[] = {
+        { L"rtkiow10x64.sys", RTKIO_SERVICE_NAME, RTKIO_DEVICE_NAME, VULN_RTKIO, IDR_RTKIO_SYS, RtkioTestPhys, L"RTKIO" },
+        { L"sawaf64e.sys",    NAL_SERVICE_NAME,   NAL_DEVICE_NAME,   VULN_NAL,   IDR_NAL_SYS,   NalTestKva,    L"NAL"   },
+        { L"dbk64.sys",       CEDRV_SERVICE_NAME, CEDRV_DEVICE_NAME, VULN_CEDRV, IDR_CEDRV_SYS, CeTestKva,     L"CE"    },
+        { L"dbutil_2_3.sys",  DBUTIL_SERVICE_NAME,DBUTIL_DEVICE_NAME,VULN_DBUTIL,IDR_DBUTIL_SYS,DbutilTestKva,  L"DBUtil"},
+    };
+    int nDrivers = sizeof(drivers)/sizeof(drivers[0]);
 
-    /* 1. Realtek rtkiow10x64.sys — PhysMap, often NOT on MS Vulnerable Driver Blocklist */
-    if (!driverLoaded) {
-        if (TryOneVulnDriver(tmpDir, L"rtkiow10x64.sys", RTKIO_SERVICE_NAME, RTKIO_DEVICE_NAME,
-                VULN_RTKIO, IDR_RTKIO_SYS, RtkioTestPhys, L"RTKIO")) {
-            driverLoaded = TRUE; activeLabel = L"RTKIO";
+    for (int d = 0; d < nDrivers; d++) {
+        if (!TryOneVulnDriver(tmpDir, drivers[d].fileName, drivers[d].svcName,
+                drivers[d].devName, drivers[d].type, drivers[d].resId,
+                drivers[d].testFn, drivers[d].label))
+            continue;
+
+        FindModuleBases();
+        if (!g_CiBase || !g_CiSize) {
+            LogFail(L"%s: ci.dll base not found", drivers[d].label);
+            UnloadVulnDriver(); continue;
         }
-    }
 
-    /* 2. Intel NAL sawaf64e.sys — KVA read/write, carbon's primary driver */
-    if (!driverLoaded) {
-        if (TryOneVulnDriver(tmpDir, L"sawaf64e.sys", NAL_SERVICE_NAME, NAL_DEVICE_NAME,
-                VULN_NAL, IDR_NAL_SYS, NalTestKva, L"NAL")) {
-            driverLoaded = TRUE; activeLabel = L"NAL";
+        LogInfo(L"%s: patching g_CiOptions...", drivers[d].label);
+        if (!DirectDSEBypass()) {
+            LogFail(L"%s: DSE bypass failed — trying next driver", drivers[d].label);
+            UnloadVulnDriver();
+            g_DTB = 0; g_CiBase = 0; g_CiSize = 0; g_NtBase = 0; g_NtSize = 0;
+            continue;
         }
+
+        LogOk(L"%s: DSE disabled — installing unsigned boot driver...", drivers[d].label);
+        BOOL installed = InstallBootDriverSimple(bootDriverSrc, svcName, destFilename);
+        if (!installed)
+            LogFail(L"%s: boot driver install failed (DSE was disabled)", drivers[d].label);
+        else
+            LogOk(L"%s: boot driver installed (no test signing needed!)", drivers[d].label);
+
+        DirectDSERestore();
+        UnloadVulnDriver();
+        return installed;
     }
 
-    /* 3. Cheat Engine dbk64.sys — open source IOCTLs, HVCI TRUE (loads even with HVCI ON) */
-    if (!driverLoaded) {
-        if (TryOneVulnDriver(tmpDir, L"dbk64.sys", CEDRV_SERVICE_NAME, CEDRV_DEVICE_NAME,
-                VULN_CEDRV, IDR_CEDRV_SYS, CeTestKva, L"CE")) {
-            driverLoaded = TRUE; activeLabel = L"CE";
-        }
-    }
-
-    /* 4. Dell dbutil_2_3.sys — signed, IOCTL verified from KDU source (HVCI FALSE fallback) */
-    if (!driverLoaded) {
-        if (TryOneVulnDriver(tmpDir, L"dbutil_2_3.sys", DBUTIL_SERVICE_NAME, DBUTIL_DEVICE_NAME,
-                VULN_DBUTIL, IDR_DBUTIL_SYS, DbutilTestKva, L"DBUtil")) {
-            driverLoaded = TRUE; activeLabel = L"DBUtil";
-        }
-    }
-
-    if (!driverLoaded) {
-        LogInfo(L"BYOVD: no working kernel VA driver found");
-        return FALSE;
-    }
-
-    FindModuleBases();
-    if (!g_CiBase || !g_CiSize) {
-        LogFail(L"%s: ci.dll base not found", activeLabel);
-        UnloadVulnDriver(); return FALSE;
-    }
-
-    LogInfo(L"%s: patching g_CiOptions via kernel VA...", activeLabel);
-    if (!DirectDSEBypass()) {
-        LogFail(L"%s: DSE bypass failed", activeLabel);
-        UnloadVulnDriver(); return FALSE;
-    }
-
-    LogOk(L"%s: DSE disabled — installing unsigned boot driver...", activeLabel);
-    BOOL installed = InstallBootDriverSimple(bootDriverSrc, svcName, destFilename);
-    if (!installed)
-        LogFail(L"%s: boot driver install failed (DSE was disabled)", activeLabel);
-    else
-        LogOk(L"%s: boot driver installed (no test signing needed!)", activeLabel);
-
-    DirectDSERestore();
-    UnloadVulnDriver();
-    return installed;
+    LogInfo(L"BYOVD: no driver could complete DSE bypass");
+    return FALSE;
 }
 
 /* ================================================================
@@ -3002,15 +2983,15 @@ static DWORD ThreadBootDriverInstallInner(void)
         return 1;
     }
 
-    /* Phase 1: Try DBUtil DSE bypass first (Secure Boot ON, no test signing) */
-    LogInfo(L"Trying DBUtil BYOVD DSE bypass (keeps Secure Boot ON)...");
+    /* Phase 1: Try BYOVD DSE bypass (RTKIO → NAL → CE → DBUtil) */
+    LogInfo(L"Trying BYOVD DSE bypass (keeps Secure Boot ON)...");
     if (TryBYOVDDSEInstall(spooferPath, L"hwidsvc", L"hwidsvc.sys")) {
-        LogOk(L"Boot driver installed via DBUtil DSE bypass!");
+        LogOk(L"Boot driver installed via BYOVD DSE bypass!");
         goto do_registry_spoof;
     }
 
     /* Phase 1b: Fallback to test signing */
-    LogInfo(L"DBUtil unavailable — falling back to test signing...");
+    LogInfo(L"BYOVD failed — falling back to test signing...");
     LogInfo(L"Enabling test signing (bcdedit)...");
     if (!EnableTestSigning()) {
         LogFail(L"Test signing gagal — pastikan Secure Boot OFF di BIOS");
@@ -3105,16 +3086,16 @@ static DWORD WINAPI ThreadTpmSpoof(LPVOID lpParam)
         swprintf_s(tpmPath, MAX_PATH, L"%shwid_tpm.sys", tmpDir);
 
         if (ExtractResource(IDR_TPM_SYS, tpmPath)) {
-            LogInfo(L"[6/6] Trying DBUtil DSE bypass for TPM driver...");
+            LogInfo(L"[6/6] Trying BYOVD DSE bypass for TPM driver...");
             if (!TryBYOVDDSEInstall(tpmPath, L"hwidtpm", L"hwidtpm.sys")) {
-                LogInfo(L"[6/6] DBUtil unavailable — falling back to test signing...");
+                LogInfo(L"[6/6] BYOVD failed — falling back to test signing...");
                 EnableTestSigning();
                 if (InstallBootDriverSimple(tpmPath, L"hwidtpm", L"hwidtpm.sys"))
                     LogOk(L"TPM boot driver installed: hwidtpm");
                 else
                     LogFail(L"[6/6] TPM boot driver install gagal");
             } else {
-                LogOk(L"TPM boot driver installed via DBUtil DSE!");
+                LogOk(L"TPM boot driver installed via BYOVD DSE!");
             }
         }
         DeleteFileW(tpmPath);
@@ -3171,16 +3152,16 @@ static DWORD WINAPI ThreadPermanentSpoof(LPVOID lpParam)
 
         DeleteFileW(spooferPath);
         if (ExtractResource(IDR_SPOOFER_SYS, spooferPath)) {
-            LogInfo(L"[3/9] Trying DBUtil DSE bypass for boot driver...");
+            LogInfo(L"[3/9] Trying BYOVD DSE bypass for boot driver...");
             if (!TryBYOVDDSEInstall(spooferPath, L"hwidsvc", L"hwidsvc.sys")) {
-                LogInfo(L"[3/9] DBUtil unavailable — falling back to test signing...");
+                LogInfo(L"[3/9] BYOVD failed — falling back to test signing...");
                 EnableTestSigning();
                 if (InstallBootDriverSimple(spooferPath, L"hwidsvc", L"hwidsvc.sys"))
                     LogOk(L"Boot driver installed (restart PC untuk aktivasi)");
                 else
                     LogFail(L"[3/9] Boot driver install gagal");
             } else {
-                LogOk(L"Boot driver installed via DBUtil DSE bypass!");
+                LogOk(L"Boot driver installed via BYOVD DSE bypass!");
             }
         }
         DeleteFileW(spooferPath);
