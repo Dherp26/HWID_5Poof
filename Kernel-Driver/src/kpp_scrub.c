@@ -20,6 +20,7 @@
  */
 
 #include <ntddk.h>
+#include <ntimage.h>
 #include <intrin.h>
 #include "kpp_scrub.h"
 
