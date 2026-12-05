@@ -907,6 +907,17 @@ static BOOL NalKernelWrite4(ULONG_PTR kernelVA, ULONG value)
     return TRUE;
 }
 
+static BOOL RtkioTestPhys(void)
+{
+    UCHAR buf[4] = {0};
+    if (!PhysRead(0x1000, buf, 4)) {
+        LogFail(L"RTKIO: PhysRead test failed");
+        return FALSE;
+    }
+    LogOk(L"RTKIO: PhysRead OK (bytes: %02X %02X %02X %02X)", buf[0], buf[1], buf[2], buf[3]);
+    return TRUE;
+}
+
 static BOOL NalTestKva(void)
 {
     g_PhysDbg = TRUE;
@@ -2894,11 +2905,32 @@ static BOOL TryBYOVDDSEInstall(LPCWSTR bootDriverSrc, LPCWSTR svcName, LPCWSTR d
     WCHAR tmpDir[MAX_PATH];
     GetTempDriverDir(tmpDir, MAX_PATH);
 
-    /* Try drivers in priority order: dbutil (Dell signed) → CE dbk64 (HVCI TRUE sample exists) */
+    /* Try drivers in priority order:
+     * 1. Realtek rtkio (PhysMap — works with Secure Boot ON, not on MS blocklist)
+     * 2. Intel NAL sawaf64e (KVA read/write — good compatibility)
+     * 3. CE dbk64 (KVA — HVCI TRUE sample)
+     * 4. Dell dbutil (KVA — HVCI FALSE fallback)
+     * Carbon spoofer uses rtkio + sawaf as primary — same approach here. */
     BOOL driverLoaded = FALSE;
     LPCWSTR activeLabel = NULL;
 
-    /* 1. Cheat Engine dbk64.sys — open source IOCTLs, HVCI TRUE (loads even with HVCI ON) */
+    /* 1. Realtek rtkiow10x64.sys — PhysMap, often NOT on MS Vulnerable Driver Blocklist */
+    if (!driverLoaded) {
+        if (TryOneVulnDriver(tmpDir, L"rtkiow10x64.sys", RTKIO_SERVICE_NAME, RTKIO_DEVICE_NAME,
+                VULN_RTKIO, IDR_RTKIO_SYS, RtkioTestPhys, L"RTKIO")) {
+            driverLoaded = TRUE; activeLabel = L"RTKIO";
+        }
+    }
+
+    /* 2. Intel NAL sawaf64e.sys — KVA read/write, carbon's primary driver */
+    if (!driverLoaded) {
+        if (TryOneVulnDriver(tmpDir, L"sawaf64e.sys", NAL_SERVICE_NAME, NAL_DEVICE_NAME,
+                VULN_NAL, IDR_NAL_SYS, NalTestKva, L"NAL")) {
+            driverLoaded = TRUE; activeLabel = L"NAL";
+        }
+    }
+
+    /* 3. Cheat Engine dbk64.sys — open source IOCTLs, HVCI TRUE (loads even with HVCI ON) */
     if (!driverLoaded) {
         if (TryOneVulnDriver(tmpDir, L"dbk64.sys", CEDRV_SERVICE_NAME, CEDRV_DEVICE_NAME,
                 VULN_CEDRV, IDR_CEDRV_SYS, CeTestKva, L"CE")) {
@@ -2906,7 +2938,7 @@ static BOOL TryBYOVDDSEInstall(LPCWSTR bootDriverSrc, LPCWSTR svcName, LPCWSTR d
         }
     }
 
-    /* 2. Dell dbutil_2_3.sys — signed, IOCTL verified from KDU source (HVCI FALSE fallback) */
+    /* 4. Dell dbutil_2_3.sys — signed, IOCTL verified from KDU source (HVCI FALSE fallback) */
     if (!driverLoaded) {
         if (TryOneVulnDriver(tmpDir, L"dbutil_2_3.sys", DBUTIL_SERVICE_NAME, DBUTIL_DEVICE_NAME,
                 VULN_DBUTIL, IDR_DBUTIL_SYS, DbutilTestKva, L"DBUtil")) {
