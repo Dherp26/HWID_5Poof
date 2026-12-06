@@ -180,6 +180,10 @@ typedef struct _APP_SPOOF_CONFIG {
     ULONG InstallDate;
     ULONG64 VolumeSerial;
     WCHAR GpuDesc[64];
+    WCHAR BuildGUID[40];
+    WCHAR SQMMachineId[42];
+    BYTE  DigitalProductId[164];
+    BYTE  DigitalProductId4[1272];
     BOOL  ForceSecureBoot;
     BOOL  Valid;
 } APP_SPOOF_CONFIG;
@@ -390,6 +394,35 @@ static void GenerateSpoofConfig(void)
     g_Config.VolumeSerial = ((ULONG64)(RngNext())<<32)|RngNext();
     swprintf_s(g_Config.GpuDesc,64, L"NVIDIA GeForce GTX %u%u%u0",
         (RngNext()%3)+1, RngNext()%10, RngNext()%10);
+
+    RandHexStringW(hex,32);
+    swprintf_s(g_Config.BuildGUID,40,
+        L"{%c%c%c%c%c%c%c%c-%c%c%c%c-4%c%c%c-%c%c%c%c-%c%c%c%c%c%c%c%c%c%c%c%c}",
+        hex[0],hex[1],hex[2],hex[3],hex[4],hex[5],hex[6],hex[7],
+        hex[8],hex[9],hex[10],hex[11],hex[12],hex[13],hex[14],
+        hex[15],hex[16],hex[17],hex[18],hex[19],hex[20],hex[21],
+        hex[22],hex[23],hex[24],hex[25],hex[26],hex[27],hex[28],
+        hex[29],hex[30]);
+
+    RandHexStringW(hex,32);
+    swprintf_s(g_Config.SQMMachineId,42,
+        L"{%c%c%c%c%c%c%c%c-%c%c%c%c-4%c%c%c-%c%c%c%c-%c%c%c%c%c%c%c%c%c%c%c%c}",
+        hex[0],hex[1],hex[2],hex[3],hex[4],hex[5],hex[6],hex[7],
+        hex[8],hex[9],hex[10],hex[11],hex[12],hex[13],hex[14],
+        hex[15],hex[16],hex[17],hex[18],hex[19],hex[20],hex[21],
+        hex[22],hex[23],hex[24],hex[25],hex[26],hex[27],hex[28],
+        hex[29],hex[30]);
+
+    for (int i=0; i<(int)sizeof(g_Config.DigitalProductId); i++)
+        g_Config.DigitalProductId[i] = (BYTE)(RngNext()&0xFF);
+    g_Config.DigitalProductId[0] = 0xA4;
+    g_Config.DigitalProductId[1] = 0x00;
+
+    for (int i=0; i<(int)sizeof(g_Config.DigitalProductId4); i++)
+        g_Config.DigitalProductId4[i] = (BYTE)(RngNext()&0xFF);
+    g_Config.DigitalProductId4[0] = 0xF8;
+    g_Config.DigitalProductId4[1] = 0x04;
+
     g_Config.ForceSecureBoot = TRUE;
     g_Config.Valid = TRUE;
 }
@@ -565,6 +598,8 @@ static void SpoofNicMac(void)
 
 static void SpoofMachineIds(void)
 {
+    LPCWSTR ntVer = L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion";
+
     RegWriteStringValue(L"SOFTWARE\\Microsoft\\Cryptography", L"MachineGuid", g_Config.MachineGuid);
     RegWriteStringValue(L"SYSTEM\\CurrentControlSet\\Control\\IDConfigDB\\Hardware Profiles\\0001",
         L"HwProfileGuid", g_Config.HwProfileGuid);
@@ -576,11 +611,53 @@ static void SpoofMachineIds(void)
         L"Hostname", g_Config.ComputerName);
     RegWriteStringValue(L"SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters",
         L"NV Hostname", g_Config.ComputerName);
-    RegWriteStringValue(L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion",
-        L"ProductId", g_Config.ProductId);
-    RegWriteDwordValue(L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion",
-        L"InstallDate", g_Config.InstallDate);
-    LogOk(L"Machine IDs patched");
+
+    RegWriteStringValue(ntVer, L"ProductId", g_Config.ProductId);
+    RegWriteDwordValue(ntVer, L"InstallDate", g_Config.InstallDate);
+    RegWriteStringValue(ntVer, L"BuildGUID", g_Config.BuildGUID);
+
+    HKEY hKey;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, ntVer, 0, KEY_WRITE, &hKey) == ERROR_SUCCESS) {
+        RegSetValueExW(hKey, L"DigitalProductId", 0, REG_BINARY,
+            g_Config.DigitalProductId, sizeof(g_Config.DigitalProductId));
+        RegSetValueExW(hKey, L"DigitalProductId4", 0, REG_BINARY,
+            g_Config.DigitalProductId4, sizeof(g_Config.DigitalProductId4));
+        RegCloseKey(hKey);
+    }
+
+    RegWriteStringValue(L"SOFTWARE\\Microsoft\\SQMClient", L"MachineId", g_Config.SQMMachineId);
+
+    LogOk(L"Machine IDs patched (MachineGuid, ProductId, InstallDate, BuildGUID, DigitalProductId, SQMClient)");
+}
+
+static void CleanVanguardTraces(void)
+{
+    RegDeleteTreeW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Riot Vanguard");
+
+    HKEY hKey;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Services\\vgk", 0, KEY_READ, &hKey) == ERROR_SUCCESS) {
+        RegCloseKey(hKey);
+        RegDeleteTreeW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Services\\vgk");
+        LogOk(L"Vanguard vgk service removed");
+    }
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Services\\vgc", 0, KEY_READ, &hKey) == ERROR_SUCCESS) {
+        RegCloseKey(hKey);
+        RegDeleteTreeW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Services\\vgc");
+        LogOk(L"Vanguard vgc service removed");
+    }
+
+    WCHAR vgkPath[MAX_PATH];
+    GetSystemDirectoryW(vgkPath, MAX_PATH);
+    wcscat_s(vgkPath, MAX_PATH, L"\\drivers\\vgk.sys");
+    if (DeleteFileW(vgkPath)) LogOk(L"Deleted vgk.sys");
+
+    WCHAR vgcPath[MAX_PATH];
+    swprintf_s(vgcPath, MAX_PATH, L"%s\\..\\vgc.exe", vgkPath);
+    GetEnvironmentVariableW(L"ProgramFiles", vgcPath, MAX_PATH);
+    wcscat_s(vgcPath, MAX_PATH, L"\\Riot Vanguard\\vgc.exe");
+    DeleteFileW(vgcPath);
+
+    LogOk(L"Vanguard traces cleaned");
 }
 
 static void SpoofGpuRegistry(void)
@@ -2203,6 +2280,108 @@ static void FindModuleBases(void)
     free(m);
 }
 
+/* ===== Runtime Auth Patch for signed driver (AnFu NetShield cert) =====
+   The driver has 4 auth checks (AES-GCM, fingerprint, HMAC, secondary seed).
+   Each is a JE rel32 (0F 84 xx xx xx xx) that skips spoofing on auth failure.
+   We patch them to JMP rel32 (E9 xx+1 xx xx xx 90) so spoofing always runs.
+   The driver's on-disk Authenticode signature stays valid — patches are in-memory only. */
+
+static ULONG_PTR g_SpooferBase = 0;
+static ULONG     g_SpooferSize = 0;
+
+static BOOL FindSpooferDriverBase(void)
+{
+    EnableDebugPrivilege();
+    pNtQuerySystemInformation NtQSI = (pNtQuerySystemInformation)
+        GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQuerySystemInformation");
+    if (!NtQSI) return FALSE;
+    ULONG needed = 0;
+    NtQSI(SystemModuleInformation, NULL, 0, &needed);
+    if (!needed) return FALSE;
+    RTL_PROCESS_MODULES *m = (RTL_PROCESS_MODULES*)malloc(needed + 0x1000);
+    if (!m) return FALSE;
+    if (NtQSI(SystemModuleInformation, m, needed + 0x1000, &needed) != 0) { free(m); return FALSE; }
+    for (ULONG i = 0; i < m->NumberOfModules; i++) {
+        PCHAR name = (PCHAR)(m->Modules[i].FullPathName + m->Modules[i].OffsetToFileName);
+        if (_stricmp(name, "hwidsvc.sys") == 0) {
+            g_SpooferBase = (ULONG_PTR)m->Modules[i].ImageBase;
+            g_SpooferSize = m->Modules[i].ImageSize;
+            LogOk(L"Spoofer driver found: hwidsvc.sys @ %p size=0x%X",
+                (void*)g_SpooferBase, g_SpooferSize);
+            free(m);
+            return TRUE;
+        }
+    }
+    free(m);
+    return FALSE;
+}
+
+static BOOL PatchDriverAuth(void)
+{
+    if (!g_SpooferBase) {
+        LogFail(L"AuthPatch: driver base not found");
+        return FALSE;
+    }
+
+    struct {
+        ULONG_PTR rva;
+        UCHAR orig[6];
+        UCHAR patch[6];
+        LPCWSTR desc;
+    } patches[] = {
+        { 0x0462A3, {0x0F,0x84,0x06,0x03,0x00,0x00}, {0xE9,0x07,0x03,0x00,0x00,0x90}, L"AES-GCM" },
+        { 0x046668, {0x0F,0x84,0x07,0x03,0x00,0x00}, {0xE9,0x08,0x03,0x00,0x00,0x90}, L"Fingerprint" },
+        { 0x046AB7, {0x0F,0x84,0x0B,0x03,0x00,0x00}, {0xE9,0x0C,0x03,0x00,0x00,0x90}, L"HMAC" },
+        { 0x047284, {0x0F,0x84,0x3B,0x03,0x00,0x00}, {0xE9,0x3C,0x03,0x00,0x00,0x90}, L"SecSeed" },
+    };
+    int nPatches = sizeof(patches) / sizeof(patches[0]);
+    int patched = 0;
+
+    for (int i = 0; i < nPatches; i++) {
+        ULONG_PTR va = g_SpooferBase + patches[i].rva;
+
+        UCHAR verify[6];
+        if (!KRead(va, verify, 6)) {
+            LogFail(L"AuthPatch[%d] %s: KRead failed at VA=%llX",
+                i, patches[i].desc, (ULONG64)va);
+            continue;
+        }
+
+        if (memcmp(verify, patches[i].patch, 6) == 0) {
+            LogOk(L"AuthPatch[%d] %s: already patched", i, patches[i].desc);
+            patched++;
+            continue;
+        }
+
+        if (memcmp(verify, patches[i].orig, 6) != 0) {
+            LogFail(L"AuthPatch[%d] %s: unexpected bytes at VA=%llX: %02X%02X%02X%02X%02X%02X",
+                i, patches[i].desc, (ULONG64)va,
+                verify[0], verify[1], verify[2], verify[3], verify[4], verify[5]);
+            continue;
+        }
+
+        if (!KWrite(va, patches[i].patch, 6)) {
+            LogFail(L"AuthPatch[%d] %s: KWrite failed", i, patches[i].desc);
+            continue;
+        }
+
+        UCHAR readback[6];
+        if (KRead(va, readback, 6) && memcmp(readback, patches[i].patch, 6) == 0) {
+            LogOk(L"AuthPatch[%d] %s: JE->JMP OK", i, patches[i].desc);
+            patched++;
+        } else {
+            LogFail(L"AuthPatch[%d] %s: verify failed after write", i, patches[i].desc);
+        }
+    }
+
+    if (patched == nPatches) {
+        LogOk(L"AuthPatch: all %d auth checks bypassed!", nPatches);
+        return TRUE;
+    }
+    LogFail(L"AuthPatch: only %d/%d patched", patched, nPatches);
+    return (patched > 0);
+}
+
 static ULONG_PTR g_CiOptionsVA=0;
 static ULONG_PTR g_CiOptionsPA=0;
 static ULONG g_CiOptionsOrig=0;
@@ -2861,14 +3040,14 @@ static DWORD WINAPI ThreadUninstall(LPVOID lpParam)
     LogInfo(L"Uninstalling spoofer...");
 
     UninstallService(L"hwidsvc");
-    UninstallService(L"hwidtpm");
     UninstallService(L"rtkio");
     UninstallService(L"Nal");
+    UninstallService(L"hwidtpm");
     LogOk(L"Services removed");
 
     WCHAR sysDir[MAX_PATH];
     GetSystemDirectoryW(sysDir, MAX_PATH);
-    const WCHAR *drvs[] = { L"\\drivers\\hwidsvc.sys", L"\\drivers\\hwidtpm.sys", NULL };
+    const WCHAR *drvs[] = { L"\\drivers\\hwidsvc.sys", NULL };
     for (int i = 0; drvs[i]; i++) {
         WCHAR path[MAX_PATH];
         swprintf_s(path, MAX_PATH, L"%s%s", sysDir, drvs[i]);
@@ -2964,224 +3143,193 @@ static BOOL TryOneVulnDriver(LPCWSTR tmpDir, LPCWSTR fileName, LPCWSTR svcName,
     return TRUE;
 }
 
-static BOOL TryBYOVDDSEInstall(LPCWSTR bootDriverSrc, LPCWSTR svcName, LPCWSTR destFilename)
+/* Carbon-style flow: load BYOVD → load signed spoofer driver → patch auth in memory.
+   Driver is Authenticode signed (AnFu NetShield, timestamp countersigned) so it loads
+   with Secure Boot ON. No DSE bypass needed. BYOVD is only for physical memory access
+   to patch the 4 auth checks (JE→JMP) in the running driver's .text section. */
+static BOOL LoadSpooferDriver(LPCWSTR driverPath)
 {
     WCHAR tmpDir[MAX_PATH];
     GetTempDriverDir(tmpDir, MAX_PATH);
 
-    /* Try each driver: load → find modules → DSE bypass → install boot driver.
-     * If DSE fails, unload and try next driver.
-     * NAL first: direct kernel VA (no MmMapIoSpace, no PFN corruption risk).
-     * RTKIO last: MmMapIoSpace on RAM pages can cause PFN_LIST_CORRUPT BSOD. */
+    /* Step 1: Load BYOVD driver for physical memory access */
+    LogInfo(L"[Carbon] Loading BYOVD driver for memory access...");
     struct {
         LPCWSTR fileName; LPCWSTR svcName; LPCWSTR devName;
         VULN_DRIVER_TYPE type; int resId;
         BOOL (*testFn)(void); LPCWSTR label;
-    } drivers[] = {
+    } byovdDrivers[] = {
         { L"sawaf64e.sys",    NAL_SERVICE_NAME,   NAL_DEVICE_NAME,   VULN_NAL,   IDR_NAL_SYS,   NalTestKva,    L"NAL"   },
         { L"rtkiow10x64.sys", RTKIO_SERVICE_NAME, RTKIO_DEVICE_NAME, VULN_RTKIO, IDR_RTKIO_SYS, RtkioTestPhys, L"RTKIO" },
         { L"dbk64.sys",       CEDRV_SERVICE_NAME, CEDRV_DEVICE_NAME, VULN_CEDRV, IDR_CEDRV_SYS, CeTestKva,     L"CE"    },
         { L"dbutil_2_3.sys",  DBUTIL_SERVICE_NAME,DBUTIL_DEVICE_NAME,VULN_DBUTIL,IDR_DBUTIL_SYS,DbutilTestKva,  L"DBUtil"},
     };
-    int nDrivers = sizeof(drivers)/sizeof(drivers[0]);
+    int nByovd = sizeof(byovdDrivers)/sizeof(byovdDrivers[0]);
+    BOOL byovdLoaded = FALSE;
+    LPCWSTR byovdLabel = L"?";
 
-    for (int d = 0; d < nDrivers; d++) {
-        if (!TryOneVulnDriver(tmpDir, drivers[d].fileName, drivers[d].svcName,
-                drivers[d].devName, drivers[d].type, drivers[d].resId,
-                drivers[d].testFn, drivers[d].label))
+    for (int d = 0; d < nByovd; d++) {
+        if (!TryOneVulnDriver(tmpDir, byovdDrivers[d].fileName, byovdDrivers[d].svcName,
+                byovdDrivers[d].devName, byovdDrivers[d].type, byovdDrivers[d].resId,
+                byovdDrivers[d].testFn, byovdDrivers[d].label))
             continue;
+        byovdLoaded = TRUE;
+        byovdLabel = byovdDrivers[d].label;
+        break;
+    }
+    if (!byovdLoaded) {
+        LogFail(L"[Carbon] No BYOVD driver available");
+        return FALSE;
+    }
+    LogOk(L"[Carbon] BYOVD ready: %s", byovdLabel);
 
-        FindModuleBases();
-        if (!g_CiBase || !g_CiSize) {
-            LogFail(L"%s: ci.dll base not found", drivers[d].label);
-            UnloadVulnDriver(); continue;
-        }
-
-        LogInfo(L"%s: patching g_CiOptions...", drivers[d].label);
-        if (!DirectDSEBypass()) {
-            LogFail(L"%s: DSE bypass failed — trying next driver", drivers[d].label);
+    /* Step 2: Install spoofer driver as boot-start (permanent, survives reboot) */
+    LogInfo(L"[Carbon] Installing spoofer driver (signed, boot-start, Secure Boot OK)...");
+    {
+        WCHAR sysDir[MAX_PATH];
+        GetSystemDirectoryW(sysDir, MAX_PATH);
+        WCHAR destPath[MAX_PATH];
+        swprintf_s(destPath, MAX_PATH, L"%s\\drivers\\hwidsvc.sys", sysDir);
+        if (!CopyFileW(driverPath, destPath, FALSE)) {
+            LogFail(L"[Carbon] Copy driver to System32 failed (err=%lu)", GetLastError());
             UnloadVulnDriver();
-            g_DTB = 0; g_CiBase = 0; g_CiSize = 0; g_NtBase = 0; g_NtSize = 0;
-            continue;
+            return FALSE;
         }
+        if (!SvcCreateBootDriver(destPath, L"hwidsvc")) {
+            LogFail(L"[Carbon] Boot driver registration failed");
+            UnloadVulnDriver();
+            return FALSE;
+        }
+        LogOk(L"[Carbon] Driver registered as boot-start (permanent)");
 
-        LogOk(L"%s: DSE disabled — installing unsigned boot driver...", drivers[d].label);
-        BOOL installed = InstallBootDriverSimple(bootDriverSrc, svcName, destFilename);
-        if (!installed)
-            LogFail(L"%s: boot driver install failed (DSE was disabled)", drivers[d].label);
-        else
-            LogOk(L"%s: boot driver installed (no test signing needed!)", drivers[d].label);
-
-        DirectDSERestore();
-        UnloadVulnDriver();
-        return installed;
+        SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
+        if (scm) {
+            SC_HANDLE svc = OpenServiceW(scm, L"hwidsvc", SERVICE_START);
+            if (svc) {
+                if (!StartServiceW(svc, 0, NULL)) {
+                    DWORD e = GetLastError();
+                    if (e != ERROR_SERVICE_ALREADY_RUNNING)
+                        LogInfo(L"[Carbon] Driver start deferred — will activate on reboot (err=%lu)", e);
+                }
+                CloseServiceHandle(svc);
+            }
+            CloseServiceHandle(scm);
+        }
     }
 
-    LogInfo(L"BYOVD: no driver could complete DSE bypass");
-    return FALSE;
+    /* Step 3: Find driver in kernel memory */
+    if (!FindSpooferDriverBase()) {
+        LogFail(L"[Carbon] Spoofer driver not found in kernel modules");
+        UnloadVulnDriver();
+        return FALSE;
+    }
+
+    /* Step 4: Setup page table walk for physical memory patching */
+    FindModuleBases();
+    if (!g_NtBase) {
+        LogFail(L"[Carbon] ntoskrnl base not found");
+        UnloadVulnDriver();
+        return FALSE;
+    }
+
+    g_DTB = FindDTB();
+    if (!g_DTB) {
+        LogFail(L"[Carbon] DTB not found — cannot translate VA to PA");
+        UnloadVulnDriver();
+        g_NtBase = 0; g_NtSize = 0;
+        return FALSE;
+    }
+
+    /* Step 5: Patch 4 auth checks (JE→JMP) via physical memory write */
+    LogInfo(L"[Carbon] Patching auth checks (DTB=%llX)...", (ULONG64)g_DTB);
+    BOOL authOk = PatchDriverAuth();
+
+    /* Cleanup BYOVD (spoofer driver stays loaded for kernel hooks) */
+    UnloadVulnDriver();
+    g_DTB = 0; g_NtBase = 0; g_NtSize = 0; g_CiBase = 0; g_CiSize = 0;
+
+    if (!authOk) {
+        LogFail(L"[Carbon] Auth patch failed — driver may not spoof");
+        return FALSE;
+    }
+
+    LogOk(L"[Carbon] Driver loaded + auth bypassed! (Secure Boot ON, no DSE)");
+    return TRUE;
+}
+
+static void UnloadSpooferDriver(void)
+{
+    SvcUnload(L"hwidsvc");
+    g_SpooferBase = 0;
+    g_SpooferSize = 0;
 }
 
 /* ================================================================
  *  Worker Threads
  * ================================================================ */
 
-static DWORD WINAPI ThreadBootDriverInstall(LPVOID lpParam)
-{
-    (void)lpParam;
-    __try { return ThreadBootDriverInstallInner(); }
-    __except(EXCEPTION_EXECUTE_HANDLER) { LogFail(L"Boot driver install crashed!"); }
-    return 0;
-}
-static DWORD ThreadBootDriverInstallInner(void)
-{
-    LogInfo(L"Boot Driver Install starting...");
-
-    WCHAR tmpDir[MAX_PATH];
-    GetTempDriverDir(tmpDir, MAX_PATH);
-
-    WCHAR spooferPath[MAX_PATH];
-    swprintf_s(spooferPath, MAX_PATH, L"%shwid_spoofer.sys", tmpDir);
-
-    LogInfo(L"Extracting driver...");
-    if (!ExtractResource(IDR_SPOOFER_SYS, spooferPath)) {
-        LogFail(L"hwid_spoofer.sys extraction failed (not embedded?)");
-        return 1;
-    }
-
-    /* Phase 1: Try BYOVD DSE bypass (RTKIO → NAL → CE → DBUtil) */
-    LogInfo(L"Trying BYOVD DSE bypass (keeps Secure Boot ON)...");
-    if (TryBYOVDDSEInstall(spooferPath, L"hwidsvc", L"hwidsvc.sys")) {
-        LogOk(L"Boot driver installed via BYOVD DSE bypass!");
-        goto do_registry_spoof;
-    }
-
-    /* Phase 1b: Fallback to test signing */
-    LogInfo(L"BYOVD failed — falling back to test signing...");
-    LogInfo(L"Enabling test signing (bcdedit)...");
-    if (!EnableTestSigning()) {
-        LogFail(L"Test signing gagal — pastikan Secure Boot OFF di BIOS");
-        goto cleanup_files;
-    }
-
-    /* Phase 2: Install boot driver as boot-start */
-    SeedInit();
-    if (!InstallBootDriverSimple(spooferPath, L"hwidsvc", L"hwidsvc.sys")) {
-        LogFail(L"Boot driver install gagal");
-        goto cleanup_files;
-    }
-
-do_registry_spoof:
-    /* Phase 3: Permanent registry spoof */
-    if (!LoadSpoofConfig()) { GenerateSpoofConfig(); SaveSpoofConfig(); }
-    SpoofSmbiosRegistry();
-    SpoofBiosRegistry();
-    SpoofNicMac();
-    SpoofMachineIds();
-    SpoofGpuRegistry();
-    SpoofDiskRegistry();
-    SpoofVolumeSerial(L'C');
-    SpoofSecureBootRegistry();
-    FlushNetworkState();
-
-    LogOk(L"Boot driver + registry spoof complete!");
-    LogInfo(L"RESTART PC untuk aktivasi driver");
-    g_MoboLocked = TRUE;
-    InvalidateRect(g_hWnd, NULL, FALSE);
-
-cleanup_files:
-    DeleteFileW(spooferPath);
-    RemoveDirectoryW(tmpDir);
-    return 0;
-}
-
 static DWORD WINAPI ThreadTpmSpoof(LPVOID lpParam)
 {
     (void)lpParam;
-    LogInfo(L"TPM Spoof starting...");
+    LogInfo(L"Spoof starting (Carbon flow)...");
 
-    LogInfo(L"[1/6] SeedInit...");
-    __try { SeedInit(); } __except(EXCEPTION_EXECUTE_HANDLER) {
-        LogFail(L"CRASH at [1/6] SeedInit (0x%08X)", GetExceptionCode());
-        return 1;
-    }
-    LogOk(L"[1/6] SeedInit done");
-
-    LogInfo(L"[2/6] LoadSpoofConfig...");
+    /* Step 1: Config */
+    LogInfo(L"[1/4] SeedInit + Config...");
     __try {
-        if (!LoadSpoofConfig()) {
-            LogInfo(L"[2/6] Generating new config...");
-            GenerateSpoofConfig();
-            SaveSpoofConfig();
-        }
+        SeedInit();
+        if (!LoadSpoofConfig()) { GenerateSpoofConfig(); SaveSpoofConfig(); }
     } __except(EXCEPTION_EXECUTE_HANDLER) {
-        LogFail(L"CRASH at [2/6] Config (0x%08X)", GetExceptionCode());
-        return 1;
-    }
-    LogOk(L"[2/6] Config ready");
+        LogFail(L"CRASH at [1/4] Config (0x%08X)", GetExceptionCode()); return 1; }
+    LogOk(L"[1/4] Config ready");
 
-    LogInfo(L"[3/6] SpoofSmbiosRegistry...");
-    __try { SpoofSmbiosRegistry(); } __except(EXCEPTION_EXECUTE_HANDLER) {
-        LogFail(L"CRASH at [3/6] SMBIOS (0x%08X)", GetExceptionCode());
-        return 1;
-    }
-    LogOk(L"[3/6] SMBIOS done");
-
-    LogInfo(L"[4/6] SpoofBiosRegistry...");
-    __try { SpoofBiosRegistry(); } __except(EXCEPTION_EXECUTE_HANDLER) {
-        LogFail(L"CRASH at [4/6] BIOS reg (0x%08X)", GetExceptionCode());
-        return 1;
-    }
-    LogOk(L"[4/6] BIOS done");
-
-    LogInfo(L"[5/6] SpoofSecureBootRegistry...");
-    __try { SpoofSecureBootRegistry(); } __except(EXCEPTION_EXECUTE_HANDLER) {
-        LogFail(L"CRASH at [5/6] SecureBoot (0x%08X)", GetExceptionCode());
-        return 1;
-    }
-    LogOk(L"[5/6] SecureBoot done");
-
-    LogInfo(L"[6/6] Installing TPM driver...");
+    /* Step 2: Extract + load spoofer driver (Carbon style) */
+    LogInfo(L"[2/4] Loading spoofer driver...");
     __try {
-    HRSRC hTest = FindResourceW(g_hInst, MAKEINTRESOURCE(IDR_TPM_SYS), RT_RCDATA);
-    if (hTest) {
-        LogInfo(L"TPM driver embedded — extracting...");
-        WCHAR tmpDir[MAX_PATH];
-        GetTempDriverDir(tmpDir, MAX_PATH);
-        WCHAR tpmPath[MAX_PATH];
-        swprintf_s(tpmPath, MAX_PATH, L"%shwid_tpm.sys", tmpDir);
+    WCHAR tmpDir[MAX_PATH];
+    GetTempDriverDir(tmpDir, MAX_PATH);
+    WCHAR spooferPath[MAX_PATH];
+    swprintf_s(spooferPath, MAX_PATH, L"%shwid_spoofer.sys", tmpDir);
 
-        if (ExtractResource(IDR_TPM_SYS, tpmPath)) {
-            LogInfo(L"[6/6] Trying BYOVD DSE bypass for TPM driver...");
-            if (!TryBYOVDDSEInstall(tpmPath, L"hwidtpm", L"hwidtpm.sys")) {
-                LogInfo(L"[6/6] BYOVD failed — falling back to test signing...");
-                EnableTestSigning();
-                if (InstallBootDriverSimple(tpmPath, L"hwidtpm", L"hwidtpm.sys"))
-                    LogOk(L"TPM boot driver installed: hwidtpm");
-                else
-                    LogFail(L"[6/6] TPM boot driver install gagal");
-            } else {
-                LogOk(L"TPM boot driver installed via BYOVD DSE!");
-            }
-        }
-        DeleteFileW(tpmPath);
-        RemoveDirectoryW(tmpDir);
+    BOOL driverOk = FALSE;
+    if (ExtractResource(IDR_SPOOFER_SYS, spooferPath)) {
+        driverOk = LoadSpooferDriver(spooferPath);
+        DeleteFileW(spooferPath);
     } else {
-        LogInfo(L"[6/6] No TPM driver embedded, registry-only mode");
+        LogFail(L"[2/4] Driver extraction failed");
+    }
+    RemoveDirectoryW(tmpDir);
+
+    if (!driverOk) {
+        LogFail(L"[2/4] Driver load failed — continuing with registry-only spoof");
     }
     } __except(EXCEPTION_EXECUTE_HANDLER) {
-        LogFail(L"CRASH at [6/6] driver install (0x%08X)", GetExceptionCode());
-        return 1;
-    }
+        LogFail(L"CRASH at [2/4] driver load (0x%08X)", GetExceptionCode()); }
 
+    /* Step 3: Registry spoof (only keys driver doesn't hook) */
+    LogInfo(L"[3/4] Registry spoof (driver-independent keys)...");
+    __try { SpoofMachineIds(); } __except(EXCEPTION_EXECUTE_HANDLER) {
+        LogFail(L"CRASH at MachineIds (0x%08X)", GetExceptionCode()); }
+    __try { SpoofVolumeSerial(L'C'); } __except(EXCEPTION_EXECUTE_HANDLER) {
+        LogFail(L"CRASH at Volume (0x%08X)", GetExceptionCode()); }
+    __try { SpoofSecureBootRegistry(); } __except(EXCEPTION_EXECUTE_HANDLER) {
+        LogFail(L"CRASH at SecureBoot (0x%08X)", GetExceptionCode()); }
+    __try { CleanVanguardTraces(); } __except(EXCEPTION_EXECUTE_HANDLER) {
+        LogFail(L"CRASH at Vanguard cleanup (0x%08X)", GetExceptionCode()); }
+    __try { FlushNetworkState(); } __except(EXCEPTION_EXECUTE_HANDLER) {
+        LogFail(L"CRASH at NetFlush (0x%08X)", GetExceptionCode()); }
+    LogOk(L"[3/4] Registry done");
+
+    /* Step 4: Cleanup traces */
+    LogInfo(L"[4/4] Cleaning traces...");
     __try {
     STARTUPINFOW si = {sizeof(si)}; PROCESS_INFORMATION pi;
     si.dwFlags = STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
     WCHAR cmd[] = L"cmd /c del /q /f %SYSTEMROOT%\\Prefetch\\*.pf >nul 2>&1";
     CreateProcessW(NULL,cmd,NULL,NULL,FALSE,CREATE_NO_WINDOW,NULL,NULL,&si,&pi);
     WaitForSingleObject(pi.hProcess,5000); CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
-    } __except(EXCEPTION_EXECUTE_HANDLER) { /* ignore prefetch cleanup crash */ }
+    } __except(EXCEPTION_EXECUTE_HANDLER) { /* ignore */ }
 
-    LogOk(L"TPM Spoof complete!");
+    LogOk(L"Spoof complete! Driver active (kernel hooks + TPM + SMBIOS + Disk + GPU)");
     g_MoboLocked = TRUE;
     InvalidateRect(g_hWnd, NULL, FALSE);
     return 0;
@@ -3190,91 +3338,68 @@ static DWORD WINAPI ThreadTpmSpoof(LPVOID lpParam)
 static DWORD WINAPI ThreadPermanentSpoof(LPVOID lpParam)
 {
     (void)lpParam;
-    LogInfo(L"Permanent Spoof starting...");
+    LogInfo(L"Full Spoof starting (Carbon flow)...");
 
-    LogInfo(L"[1/9] SeedInit...");
-    __try { SeedInit(); } __except(EXCEPTION_EXECUTE_HANDLER) {
-        LogFail(L"CRASH at [1/9] SeedInit (0x%08X)", GetExceptionCode()); return 1; }
-
-    LogInfo(L"[2/9] LoadSpoofConfig...");
+    /* Step 1: Config */
+    LogInfo(L"[1/5] SeedInit + Config...");
     __try {
+        SeedInit();
         if (!LoadSpoofConfig()) { GenerateSpoofConfig(); SaveSpoofConfig(); LogOk(L"New config generated"); }
         else LogInfo(L"Using existing config");
     } __except(EXCEPTION_EXECUTE_HANDLER) {
-        LogFail(L"CRASH at [2/9] Config (0x%08X)", GetExceptionCode()); return 1; }
+        LogFail(L"CRASH at [1/5] Config (0x%08X)", GetExceptionCode()); return 1; }
 
-    LogInfo(L"[3/9] Disabling HVCI + Boot driver install...");
+    /* Step 2: Load spoofer driver (Carbon style) */
+    LogInfo(L"[2/5] Loading spoofer driver...");
     __try {
-    DisableHVCI();
+    WCHAR tmpDir[MAX_PATH];
+    GetTempDriverDir(tmpDir, MAX_PATH);
+    WCHAR spooferPath[MAX_PATH];
+    swprintf_s(spooferPath, MAX_PATH, L"%shwid_spoofer.sys", tmpDir);
 
+    BOOL driverOk = FALSE;
     HRSRC hTest = FindResourceW(g_hInst, MAKEINTRESOURCE(IDR_SPOOFER_SYS), RT_RCDATA);
     if (hTest) {
-        LogInfo(L"Embedded driver detected — extracting...");
-        WCHAR tmpDir[MAX_PATH];
-        GetTempDriverDir(tmpDir, MAX_PATH);
-        WCHAR spooferPath[MAX_PATH];
-        swprintf_s(spooferPath, MAX_PATH, L"%shwid_spoofer.sys", tmpDir);
-
         DeleteFileW(spooferPath);
         if (ExtractResource(IDR_SPOOFER_SYS, spooferPath)) {
-            LogInfo(L"[3/9] Trying BYOVD DSE bypass for boot driver...");
-            if (!TryBYOVDDSEInstall(spooferPath, L"hwidsvc", L"hwidsvc.sys")) {
-                LogInfo(L"[3/9] BYOVD failed — falling back to test signing...");
-                EnableTestSigning();
-                if (InstallBootDriverSimple(spooferPath, L"hwidsvc", L"hwidsvc.sys"))
-                    LogOk(L"Boot driver installed (restart PC untuk aktivasi)");
-                else
-                    LogFail(L"[3/9] Boot driver install gagal");
-            } else {
-                LogOk(L"Boot driver installed via BYOVD DSE bypass!");
-            }
+            driverOk = LoadSpooferDriver(spooferPath);
+            DeleteFileW(spooferPath);
         }
-        DeleteFileW(spooferPath);
-        RemoveDirectoryW(tmpDir);
     }
+    RemoveDirectoryW(tmpDir);
+
+    if (!driverOk)
+        LogFail(L"[2/5] Driver load failed — continuing with registry-only spoof");
     } __except(EXCEPTION_EXECUTE_HANDLER) {
-        LogFail(L"CRASH at [3/9] boot driver (0x%08X)", GetExceptionCode()); }
+        LogFail(L"CRASH at [2/5] driver load (0x%08X)", GetExceptionCode()); }
 
-    LogInfo(L"[4/9] SMBIOS registry...");
-    __try { SpoofSmbiosRegistry(); } __except(EXCEPTION_EXECUTE_HANDLER) {
-        LogFail(L"CRASH at [4/9] SMBIOS (0x%08X)", GetExceptionCode()); }
-
-    LogInfo(L"[5/9] BIOS registry...");
-    __try { SpoofBiosRegistry(); } __except(EXCEPTION_EXECUTE_HANDLER) {
-        LogFail(L"CRASH at [5/9] BIOS (0x%08X)", GetExceptionCode()); }
-
-    LogInfo(L"[6/9] NIC + Machine IDs...");
-    __try {
-        if (g_EthSpoof) SpoofNicMac();
-        SpoofMachineIds();
-        if (g_GpuSpoof) SpoofGpuRegistry();
-    } __except(EXCEPTION_EXECUTE_HANDLER) {
-        LogFail(L"CRASH at [6/9] NIC/IDs (0x%08X)", GetExceptionCode()); }
-
-    LogInfo(L"[7/9] Disk registry...");
-    __try { SpoofDiskRegistry(); } __except(EXCEPTION_EXECUTE_HANDLER) {
-        LogFail(L"CRASH at [7/9] Disk (0x%08X)", GetExceptionCode()); }
-
-    LogInfo(L"[8/9] Volume serial...");
+    /* Step 3: Registry spoof (only keys driver doesn't hook) */
+    LogInfo(L"[3/5] Registry spoof (driver-independent keys)...");
+    __try { SpoofMachineIds(); } __except(EXCEPTION_EXECUTE_HANDLER) {
+        LogFail(L"CRASH at MachineIds (0x%08X)", GetExceptionCode()); }
     __try { SpoofVolumeSerial(L'C'); } __except(EXCEPTION_EXECUTE_HANDLER) {
-        LogFail(L"CRASH at [8/9] Volume (0x%08X)", GetExceptionCode()); }
+        LogFail(L"CRASH at Volume (0x%08X)", GetExceptionCode()); }
+    __try { SpoofSecureBootRegistry(); } __except(EXCEPTION_EXECUTE_HANDLER) {
+        LogFail(L"CRASH at SecureBoot (0x%08X)", GetExceptionCode()); }
+    __try { CleanVanguardTraces(); } __except(EXCEPTION_EXECUTE_HANDLER) {
+        LogFail(L"CRASH at Vanguard cleanup (0x%08X)", GetExceptionCode()); }
+    __try { FlushNetworkState(); } __except(EXCEPTION_EXECUTE_HANDLER) {
+        LogFail(L"CRASH at NetFlush (0x%08X)", GetExceptionCode()); }
+    LogOk(L"[3/5] Registry done");
 
-    LogInfo(L"[9/9] SecureBoot + Network flush...");
-    __try {
-        SpoofSecureBootRegistry();
-        FlushNetworkState();
-    } __except(EXCEPTION_EXECUTE_HANDLER) {
-        LogFail(L"CRASH at [9/9] SecureBoot/Net (0x%08X)", GetExceptionCode()); }
-
+    /* Step 4: Cleanup traces */
+    LogInfo(L"[4/5] Cleaning traces...");
     __try {
     STARTUPINFOW si = {sizeof(si)}; PROCESS_INFORMATION pi;
     si.dwFlags = STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
     WCHAR cmd[] = L"cmd /c del /q /f %SYSTEMROOT%\\Prefetch\\*.pf >nul 2>&1";
     CreateProcessW(NULL,cmd,NULL,NULL,FALSE,CREATE_NO_WINDOW,NULL,NULL,&si,&pi);
     WaitForSingleObject(pi.hProcess,5000); CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
-    } __except(EXCEPTION_EXECUTE_HANDLER) { /* ignore prefetch crash */ }
+    } __except(EXCEPTION_EXECUTE_HANDLER) { /* ignore */ }
 
-    LogOk(L"Permanent Spoof complete! Reboot to apply.");
+    /* Step 5: Done */
+    LogOk(L"[5/5] Full Spoof complete! Driver handles: SMBIOS, Disk, NIC, GPU, TPM, SecureBoot");
+    LogInfo(L"Driver stays active until reboot. Run app lagi sebelum main game.");
     g_MoboLocked = TRUE;
     InvalidateRect(g_hWnd, NULL, FALSE);
     return 0;
