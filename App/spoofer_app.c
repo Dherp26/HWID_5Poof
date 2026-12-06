@@ -986,12 +986,15 @@ static BOOL NalKernelWrite4(ULONG_PTR kernelVA, ULONG value)
 
 static BOOL RtkioTestPhys(void)
 {
+    g_PhysDbg = TRUE;
     UCHAR buf[4] = {0};
     if (!PhysRead(0x1000, buf, 4)) {
         LogFail(L"RTKIO: PhysRead test failed");
+        g_PhysDbg = FALSE;
         return FALSE;
     }
     LogOk(L"RTKIO: PhysRead OK (bytes: %02X %02X %02X %02X)", buf[0], buf[1], buf[2], buf[3]);
+    g_PhysDbg = FALSE;
     return TRUE;
 }
 
@@ -1446,6 +1449,30 @@ static BOOL PhysRead(ULONG_PTR pa, PVOID buf, ULONG sz)
                     done += c;
                 }
                 return TRUE;
+            } else if (g_RtkioMapIoctl == 10) {
+                RTKIO_MAP_IN in = { alignPA, mapSz };
+                RTKIO_MAP_OUT out = {0};
+                if (!DeviceIoControl(g_hDev, g_RtkioWorkingIoctl, &in,sizeof(in), &out,sizeof(out), &ret, NULL)) return FALSE;
+                if (!out.MappedVA) return FALSE;
+                __try { RtlCopyMemory(buf, (PVOID)(out.MappedVA+off), sz); }
+                __except(EXCEPTION_EXECUTE_HANDLER) {
+                    RTKIO_UNMAP_IN u={alignPA,out.MappedVA,mapSz};
+                    DeviceIoControl(g_hDev,IOCTL_RTKIO_UNMAP,&u,sizeof(u),NULL,0,&ret,NULL); return FALSE; }
+                RTKIO_UNMAP_IN u={alignPA,out.MappedVA,mapSz};
+                DeviceIoControl(g_hDev,IOCTL_RTKIO_UNMAP,&u,sizeof(u),NULL,0,&ret,NULL);
+                return TRUE;
+            } else if (g_RtkioMapIoctl == 11) {
+                struct { ULONG_PTR PhysAddr; ULONG MapSize; ULONG Pad; } mapIn = { alignPA, mapSz, 0 };
+                ULONG_PTR mapVA = 0;
+                if (!DeviceIoControl(g_hDev, g_RtkioWorkingIoctl, &mapIn,16, &mapVA,8, &ret, NULL)) return FALSE;
+                if (!mapVA) return FALSE;
+                __try { RtlCopyMemory(buf, (PVOID)(mapVA+off), sz); }
+                __except(EXCEPTION_EXECUTE_HANDLER) {
+                    struct { ULONG_PTR VA; ULONG Sz; ULONG Pad; } unmIn = { mapVA, mapSz, 0 };
+                    DeviceIoControl(g_hDev,IOCTL_RTKIO_UNMAP,&unmIn,sizeof(unmIn),NULL,0,&ret,NULL); return FALSE; }
+                struct { ULONG_PTR VA; ULONG Sz; ULONG Pad; } unmIn = { mapVA, mapSz, 0 };
+                DeviceIoControl(g_hDev,IOCTL_RTKIO_UNMAP,&unmIn,sizeof(unmIn),NULL,0,&ret,NULL);
+                return TRUE;
             }
         }
 
@@ -1587,6 +1614,57 @@ static BOOL PhysRead(ULONG_PTR pa, PVOID buf, ULONG sz)
                 }
             }
         }
+        /* Last resort: MmMapIoSpace single-page map+unmap (PFN risk on RAM pages) */
+        if (g_PhysDbg) LogInfo(L"RTKIO: direct IOCTLs failed, trying MmMapIoSpace (single-page)...");
+        {
+            DWORD mapIoctls[] = { IOCTL_RTKIO_MAP, IOCTL_RTKIO_MAP2 };
+            /* Strategy: packed struct (12/20 bytes) — most common RTKIO version */
+            RTKIO_MAP_IN in = { alignPA, mapSz };
+            RTKIO_MAP_OUT out = {0};
+            for (int t = 0; t < 2; t++) {
+                memset(&out, 0, sizeof(out));
+                ioc = DeviceIoControl(g_hDev, mapIoctls[t], &in,sizeof(in), &out,sizeof(out), &ret, NULL);
+                e1 = GetLastError();
+                if (g_PhysDbg) LogInfo(L"RTKIO MmMap packed[%d] ioctl=%08X: %s err=%lu VA=%llX",
+                    t, mapIoctls[t], ioc?L"OK":L"FAIL", e1, (ULONG64)out.MappedVA);
+                if (ioc && out.MappedVA) {
+                    __try { RtlCopyMemory(buf, (PVOID)(out.MappedVA+off), sz); }
+                    __except(EXCEPTION_EXECUTE_HANDLER) {
+                        RTKIO_UNMAP_IN u={alignPA,out.MappedVA,mapSz};
+                        DeviceIoControl(g_hDev,IOCTL_RTKIO_UNMAP,&u,sizeof(u),NULL,0,&ret,NULL);
+                        return FALSE;
+                    }
+                    RTKIO_UNMAP_IN u={alignPA,out.MappedVA,mapSz};
+                    DeviceIoControl(g_hDev,IOCTL_RTKIO_UNMAP,&u,sizeof(u),NULL,0,&ret,NULL);
+                    if(g_PhysDbg) { LogOk(L"RTKIO MmMapIoSpace read OK PA=%llX", (ULONG64)pa); g_PhysDbg=FALSE; }
+                    g_RtkioMapIoctl = 10; g_RtkioWorkingIoctl = mapIoctls[t]; return TRUE;
+                }
+            }
+            /* Strategy: exact sizes (in=16, out=8) */
+            {
+                struct { ULONG_PTR PhysAddr; ULONG MapSize; ULONG Pad; } mapIn = { alignPA, mapSz, 0 };
+                ULONG_PTR mapVA = 0;
+                for (int t = 0; t < 2; t++) {
+                    mapVA = 0;
+                    ioc = DeviceIoControl(g_hDev, mapIoctls[t], &mapIn,16, &mapVA,8, &ret, NULL);
+                    e1 = GetLastError();
+                    if (g_PhysDbg) LogInfo(L"RTKIO MmMap exact[%d] ioctl=%08X: %s err=%lu VA=%llX",
+                        t, mapIoctls[t], ioc?L"OK":L"FAIL", e1, (ULONG64)mapVA);
+                    if (ioc && mapVA) {
+                        __try { RtlCopyMemory(buf, (PVOID)(mapVA+off), sz); }
+                        __except(EXCEPTION_EXECUTE_HANDLER) {
+                            struct { ULONG_PTR VA; ULONG Sz; ULONG Pad; } unmIn = { mapVA, mapSz, 0 };
+                            DeviceIoControl(g_hDev,IOCTL_RTKIO_UNMAP,&unmIn,sizeof(unmIn),NULL,0,&ret,NULL);
+                            return FALSE;
+                        }
+                        struct { ULONG_PTR VA; ULONG Sz; ULONG Pad; } unmIn = { mapVA, mapSz, 0 };
+                        DeviceIoControl(g_hDev,IOCTL_RTKIO_UNMAP,&unmIn,sizeof(unmIn),NULL,0,&ret,NULL);
+                        if(g_PhysDbg) { LogOk(L"RTKIO MmMap exact read OK PA=%llX VA=%llX", (ULONG64)pa, (ULONG64)mapVA); g_PhysDbg=FALSE; }
+                        g_RtkioMapIoctl = 11; g_RtkioWorkingIoctl = mapIoctls[t]; return TRUE;
+                    }
+                }
+            }
+        }
         if (g_PhysDbg) ProbeDriverIoctls();
         return FALSE;
     }
@@ -1716,6 +1794,32 @@ static BOOL PhysWrite(ULONG_PTR pa, PVOID buf, ULONG sz)
                 if (!DeviceIoControl(g_hDev, IOCTL_RTKIO_WRITE, &wr,sizeof(wr), NULL,0, &ret, NULL)) return FALSE;
                 done += c;
             }
+            return TRUE;
+        }
+        if (g_RtkioMapIoctl == 10) {
+            RTKIO_MAP_IN in = { alignPA, mapSz };
+            RTKIO_MAP_OUT out = {0};
+            if (!DeviceIoControl(g_hDev, g_RtkioWorkingIoctl, &in,sizeof(in), &out,sizeof(out), &ret, NULL)) return FALSE;
+            if (!out.MappedVA) return FALSE;
+            __try { RtlCopyMemory((PVOID)(out.MappedVA+off), buf, sz); }
+            __except(EXCEPTION_EXECUTE_HANDLER) {
+                RTKIO_UNMAP_IN u={alignPA,out.MappedVA,mapSz};
+                DeviceIoControl(g_hDev,IOCTL_RTKIO_UNMAP,&u,sizeof(u),NULL,0,&ret,NULL); return FALSE; }
+            RTKIO_UNMAP_IN u={alignPA,out.MappedVA,mapSz};
+            DeviceIoControl(g_hDev,IOCTL_RTKIO_UNMAP,&u,sizeof(u),NULL,0,&ret,NULL);
+            return TRUE;
+        }
+        if (g_RtkioMapIoctl == 11) {
+            struct { ULONG_PTR PhysAddr; ULONG MapSize; ULONG Pad; } mapIn = { alignPA, mapSz, 0 };
+            ULONG_PTR mapVA = 0;
+            if (!DeviceIoControl(g_hDev, g_RtkioWorkingIoctl, &mapIn,16, &mapVA,8, &ret, NULL)) return FALSE;
+            if (!mapVA) return FALSE;
+            __try { RtlCopyMemory((PVOID)(mapVA+off), buf, sz); }
+            __except(EXCEPTION_EXECUTE_HANDLER) {
+                struct { ULONG_PTR VA; ULONG Sz; ULONG Pad; } unmIn = { mapVA, mapSz, 0 };
+                DeviceIoControl(g_hDev,IOCTL_RTKIO_UNMAP,&unmIn,sizeof(unmIn),NULL,0,&ret,NULL); return FALSE; }
+            struct { ULONG_PTR VA; ULONG Sz; ULONG Pad; } unmIn = { mapVA, mapSz, 0 };
+            DeviceIoControl(g_hDev,IOCTL_RTKIO_UNMAP,&unmIn,sizeof(unmIn),NULL,0,&ret,NULL);
             return TRUE;
         }
         return FALSE;
@@ -2939,8 +3043,6 @@ static BOOL LoadSpooferDriver(LPCWSTR driverPath)
     } byovdDrivers[] = {
         { L"sawaf64e.sys",    NAL_SERVICE_NAME,   NAL_DEVICE_NAME,   VULN_NAL,   IDR_NAL_SYS,   NalTestKva,    L"NAL"   },
         { L"rtkiow10x64.sys", RTKIO_SERVICE_NAME, RTKIO_DEVICE_NAME, VULN_RTKIO, IDR_RTKIO_SYS, RtkioTestPhys, L"RTKIO" },
-        { L"dbk64.sys",       CEDRV_SERVICE_NAME, CEDRV_DEVICE_NAME, VULN_CEDRV, IDR_CEDRV_SYS, CeTestKva,     L"CE"    },
-        { L"dbutil_2_3.sys",  DBUTIL_SERVICE_NAME,DBUTIL_DEVICE_NAME,VULN_DBUTIL,IDR_DBUTIL_SYS,DbutilTestKva,  L"DBUtil"},
     };
     int nByovd = sizeof(byovdDrivers)/sizeof(byovdDrivers[0]);
     BOOL byovdLoaded = FALSE;
