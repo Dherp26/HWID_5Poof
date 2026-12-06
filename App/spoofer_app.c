@@ -926,11 +926,11 @@ static BOOL InstallBootDriverSimple(LPCWSTR srcPath, LPCWSTR serviceName, LPCWST
         LogFail(L"Copy driver ke System32 gagal (err=%lu)", GetLastError());
         return FALSE;
     }
-    if (!SvcCreateBootDriver(sysDrvPath, serviceName)) {
+    if (!SvcCreateBootDriver(serviceName)) {
         LogFail(L"Boot driver registration gagal (err=%lu)", GetLastError());
         return FALSE;
     }
-    LogOk(L"Boot driver registered: %s (boot-start, System Bus Extender)", serviceName);
+    LogOk(L"Boot driver registered: %s (boot-start)", serviceName);
 
     SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CREATE_SERVICE);
     if (scm) {
@@ -1148,20 +1148,25 @@ static void SvcUnload(LPCWSTR name)
     CloseServiceHandle(scm);
 }
 
-static BOOL SvcCreateBootDriver(LPCWSTR driverPath, LPCWSTR serviceName)
+static BOOL SvcCreateBootDriver(LPCWSTR serviceName)
 {
+    /* Boot-start driver path must use \SystemRoot\ (boot loader doesn't know C:)
+       Load order group = NULL → loads after all ordered groups (safest) */
+    WCHAR bootPath[MAX_PATH];
+    swprintf_s(bootPath, MAX_PATH, L"\\SystemRoot\\System32\\drivers\\%s.sys", serviceName);
+
     SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CREATE_SERVICE);
     if (!scm) return FALSE;
     SC_HANDLE svc = CreateServiceW(scm, serviceName, serviceName,
         SERVICE_ALL_ACCESS, SERVICE_KERNEL_DRIVER, SERVICE_BOOT_START,
-        SERVICE_ERROR_NORMAL, driverPath, L"System Bus Extender",
+        SERVICE_ERROR_NORMAL, bootPath, NULL,
         NULL, NULL, NULL, NULL);
     if (!svc) {
         if (GetLastError()==ERROR_SERVICE_EXISTS) {
             svc = OpenServiceW(scm, serviceName, SERVICE_ALL_ACCESS);
             if (svc) ChangeServiceConfigW(svc, SERVICE_KERNEL_DRIVER,
-                SERVICE_BOOT_START, SERVICE_ERROR_NORMAL, driverPath,
-                L"System Bus Extender", NULL, NULL, NULL, NULL, serviceName);
+                SERVICE_BOOT_START, SERVICE_ERROR_NORMAL, bootPath,
+                NULL, NULL, NULL, NULL, NULL, serviceName);
         }
     }
     BOOL ok = (svc != NULL);
@@ -3147,13 +3152,28 @@ static BOOL TryOneVulnDriver(LPCWSTR tmpDir, LPCWSTR fileName, LPCWSTR svcName,
     return TRUE;
 }
 
-/* Carbon flow: BYOVD → DSE bypass → load driver (demand-start) → patch auth → restore DSE.
-   Driver stays loaded until reboot. Run app again after each reboot.
-   No boot-start (causes boot loop if auth isn't patched yet). */
+/* Carbon flow:
+   - If driver already loaded (boot-start from previous run): just patch auth
+   - If not loaded: BYOVD → DSE bypass → load demand-start → patch auth → restore DSE
+   - After success: register as boot-start for next reboot (permanent)
+   Boot-start driver loads before Vanguard. Auth fails silently → driver passive.
+   App patches auth after login → hooks activate. */
 static BOOL LoadSpooferDriver(LPCWSTR driverPath)
 {
     WCHAR tmpDir[MAX_PATH];
     GetTempDriverDir(tmpDir, MAX_PATH);
+
+    /* Check if driver is already loaded from boot-start (previous run registered it) */
+    BOOL alreadyLoaded = FindSpooferDriverBase();
+    BOOL needDSE = FALSE;
+
+    if (alreadyLoaded) {
+        LogOk(L"[Carbon] Driver already loaded (boot-start) @ %llX", (ULONG64)g_SpooferBase);
+    } else {
+        /* Not loaded yet — need BYOVD + DSE bypass to load now */
+        LogInfo(L"[Carbon] Driver not loaded — loading via BYOVD + DSE...");
+        needDSE = TRUE;
+    }
 
     /* Step 1: Load BYOVD driver for physical memory access */
     LogInfo(L"[Carbon] Loading BYOVD driver...");
@@ -3186,7 +3206,7 @@ static BOOL LoadSpooferDriver(LPCWSTR driverPath)
     }
     LogOk(L"[Carbon] BYOVD ready: %s", byovdLabel);
 
-    /* Step 2: Find kernel modules + DTB for DSE bypass and auth patch */
+    /* Step 2: Find kernel modules + DTB */
     FindModuleBases();
     if (!g_NtBase) {
         LogFail(L"[Carbon] ntoskrnl base not found");
@@ -3203,63 +3223,80 @@ static BOOL LoadSpooferDriver(LPCWSTR driverPath)
     }
     LogOk(L"[Carbon] DTB=%llX", (ULONG64)g_DTB);
 
-    /* Step 3: DSE bypass (g_CiOptions = 0) so we can load the driver */
-    LogInfo(L"[Carbon] Disabling DSE (g_CiOptions)...");
-    if (!DirectDSEBypass()) {
-        LogFail(L"[Carbon] DSE bypass failed");
-        UnloadVulnDriver();
-        g_DTB = 0; g_NtBase = 0; g_NtSize = 0;
-        return FALSE;
-    }
+    /* Step 3: If driver not loaded, DSE bypass + load demand-start */
+    if (needDSE) {
+        LogInfo(L"[Carbon] DSE bypass (g_CiOptions = 0)...");
+        if (!DirectDSEBypass()) {
+            LogFail(L"[Carbon] DSE bypass failed");
+            UnloadVulnDriver();
+            g_DTB = 0; g_NtBase = 0; g_NtSize = 0;
+            return FALSE;
+        }
 
-    /* Step 4: Copy driver + load as demand-start (not boot-start!) */
-    LogInfo(L"[Carbon] Loading spoofer driver (demand-start, DSE disabled)...");
-    WCHAR sysDir[MAX_PATH];
-    GetSystemDirectoryW(sysDir, MAX_PATH);
-    WCHAR destPath[MAX_PATH];
-    swprintf_s(destPath, MAX_PATH, L"%s\\drivers\\hwidsvc.sys", sysDir);
-    if (!CopyFileW(driverPath, destPath, FALSE)) {
-        LogFail(L"[Carbon] Copy driver failed (err=%lu)", GetLastError());
+        LogInfo(L"[Carbon] Loading spoofer driver (demand-start)...");
+        WCHAR sysDir[MAX_PATH];
+        GetSystemDirectoryW(sysDir, MAX_PATH);
+        WCHAR destPath[MAX_PATH];
+        swprintf_s(destPath, MAX_PATH, L"%s\\drivers\\hwidsvc.sys", sysDir);
+        if (!CopyFileW(driverPath, destPath, FALSE)) {
+            LogFail(L"[Carbon] Copy driver failed (err=%lu)", GetLastError());
+            DirectDSERestore();
+            UnloadVulnDriver();
+            g_DTB = 0; g_NtBase = 0; g_NtSize = 0;
+            return FALSE;
+        }
+
+        if (!SvcLoad(destPath, L"hwidsvc")) {
+            LogFail(L"[Carbon] Driver load failed");
+            DirectDSERestore();
+            UnloadVulnDriver();
+            g_DTB = 0; g_NtBase = 0; g_NtSize = 0;
+            return FALSE;
+        }
+
         DirectDSERestore();
-        UnloadVulnDriver();
-        g_DTB = 0; g_NtBase = 0; g_NtSize = 0;
-        return FALSE;
+        LogOk(L"[Carbon] Driver loaded, DSE restored");
+
+        if (!FindSpooferDriverBase()) {
+            LogFail(L"[Carbon] Driver not found in kernel modules after load");
+            UnloadVulnDriver();
+            g_DTB = 0; g_NtBase = 0; g_NtSize = 0;
+            return FALSE;
+        }
     }
 
-    if (!SvcLoad(destPath, L"hwidsvc")) {
-        LogFail(L"[Carbon] Driver load failed (DSE mungkin masih aktif?)");
-        DirectDSERestore();
-        UnloadVulnDriver();
-        g_DTB = 0; g_NtBase = 0; g_NtSize = 0;
-        return FALSE;
-    }
-
-    /* Step 5: Restore DSE immediately (driver already loaded) */
-    DirectDSERestore();
-    LogOk(L"[Carbon] Driver loaded, DSE restored");
-
-    /* Step 6: Find driver base + patch auth */
-    if (!FindSpooferDriverBase()) {
-        LogFail(L"[Carbon] Spoofer driver not found in kernel modules");
-        UnloadVulnDriver();
-        g_DTB = 0; g_NtBase = 0; g_NtSize = 0;
-        return FALSE;
-    }
-
-    LogInfo(L"[Carbon] Patching auth (base=%llX, DTB=%llX)...",
-        (ULONG64)g_SpooferBase, (ULONG64)g_DTB);
+    /* Step 4: Patch 4 auth checks (JE→JMP) */
+    LogInfo(L"[Carbon] Patching auth (base=%llX)...", (ULONG64)g_SpooferBase);
     BOOL authOk = PatchDriverAuth();
+
+    if (!authOk) {
+        UnloadVulnDriver();
+        g_DTB = 0; g_NtBase = 0; g_NtSize = 0; g_CiBase = 0; g_CiSize = 0;
+        LogFail(L"[Carbon] Auth patch failed");
+        return FALSE;
+    }
+    LogOk(L"[Carbon] Auth bypassed!");
+
+    /* Step 5: Register as boot-start for next reboot (permanent)
+       Path uses \SystemRoot\ (boot loader doesn't know C:)
+       No load order group (loads after all ordered groups = safer) */
+    LogInfo(L"[Carbon] Registering boot-start for permanent spoof...");
+    WCHAR sysDir2[MAX_PATH];
+    GetSystemDirectoryW(sysDir2, MAX_PATH);
+    WCHAR destPath2[MAX_PATH];
+    swprintf_s(destPath2, MAX_PATH, L"%s\\drivers\\hwidsvc.sys", sysDir2);
+    CopyFileW(driverPath, destPath2, FALSE);
+    if (SvcCreateBootDriver(L"hwidsvc")) {
+        LogOk(L"[Carbon] Boot-start registered (permanent, loads before Vanguard)");
+    } else {
+        LogInfo(L"[Carbon] Boot-start registration failed (non-fatal, demand-start still works)");
+    }
 
     /* Cleanup BYOVD — spoofer driver stays loaded */
     UnloadVulnDriver();
     g_DTB = 0; g_NtBase = 0; g_NtSize = 0; g_CiBase = 0; g_CiSize = 0;
 
-    if (!authOk) {
-        LogFail(L"[Carbon] Auth patch failed");
-        return FALSE;
-    }
-
-    LogOk(L"[Carbon] Driver loaded + auth bypassed!");
+    LogOk(L"[Carbon] Driver active! Hooks: SMBIOS, Disk, NIC, GPU, TPM");
     return TRUE;
 }
 
@@ -3339,6 +3376,7 @@ static DWORD WINAPI ThreadTpmSpoof(LPVOID lpParam)
 
     if (driverOk) {
         LogOk(L"Spoof complete! Driver active (SMBIOS + Disk + NIC + GPU + TPM)");
+        LogInfo(L"Permanent: driver akan auto-load tiap boot. Jalankan app lagi untuk patch auth.");
     } else {
         LogOk(L"Registry-only spoof done (driver tidak aktif)");
     }
@@ -3415,7 +3453,7 @@ static DWORD WINAPI ThreadPermanentSpoof(LPVOID lpParam)
     /* Step 5: Done */
     if (driverOk) {
         LogOk(L"[5/5] Full Spoof complete! Driver: SMBIOS, Disk, NIC, GPU, TPM, SecureBoot");
-        LogInfo(L"Driver aktif sampai reboot. Jalankan app lagi setelah reboot.");
+        LogInfo(L"Permanent: driver auto-load tiap boot. Jalankan app lagi untuk patch auth.");
     } else {
         LogOk(L"[5/5] Registry-only spoof done (driver tidak aktif)");
     }
