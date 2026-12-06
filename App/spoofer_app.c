@@ -3147,16 +3147,69 @@ static BOOL TryOneVulnDriver(LPCWSTR tmpDir, LPCWSTR fileName, LPCWSTR svcName,
     return TRUE;
 }
 
-/* Carbon-style flow: load BYOVD → load signed spoofer driver → patch auth in memory.
-   Driver is Authenticode signed (AnFu NetShield, timestamp countersigned) so it loads
-   with Secure Boot ON. No DSE bypass needed. BYOVD is only for physical memory access
-   to patch the 4 auth checks (JE→JMP) in the running driver's .text section. */
-static BOOL LoadSpooferDriver(LPCWSTR driverPath)
+/* Carbon 2-phase flow:
+   Phase 1 (first run):  install boot-start driver → need reboot
+   Phase 2 (after reboot): driver already loaded → BYOVD → patch auth → done
+   Returns: 2 = need reboot (phase 1 done), 1 = auth patched (phase 2 done), 0 = fail */
+static int LoadSpooferDriver(LPCWSTR driverPath)
 {
     WCHAR tmpDir[MAX_PATH];
     GetTempDriverDir(tmpDir, MAX_PATH);
 
-    /* Step 1: Load BYOVD driver for physical memory access */
+    /* Check if driver is already loaded from a previous boot (Phase 2) */
+    BOOL alreadyLoaded = FindSpooferDriverBase();
+
+    if (!alreadyLoaded) {
+        /* Phase 1: Install boot-start driver */
+        LogInfo(L"[Carbon] Phase 1: Installing spoofer driver (boot-start)...");
+        WCHAR sysDir[MAX_PATH];
+        GetSystemDirectoryW(sysDir, MAX_PATH);
+        WCHAR destPath[MAX_PATH];
+        swprintf_s(destPath, MAX_PATH, L"%s\\drivers\\hwidsvc.sys", sysDir);
+        if (!CopyFileW(driverPath, destPath, FALSE)) {
+            LogFail(L"[Carbon] Copy driver to System32 failed (err=%lu)", GetLastError());
+            return 0;
+        }
+        if (!SvcCreateBootDriver(destPath, L"hwidsvc")) {
+            LogFail(L"[Carbon] Boot driver registration failed");
+            return 0;
+        }
+        LogOk(L"[Carbon] Driver registered as boot-start (permanent)");
+
+        SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
+        if (scm) {
+            SC_HANDLE svc = OpenServiceW(scm, L"hwidsvc", SERVICE_START);
+            if (svc) {
+                if (StartServiceW(svc, 0, NULL)) {
+                    LogOk(L"[Carbon] Driver started at runtime!");
+                    CloseServiceHandle(svc); CloseServiceHandle(scm);
+                    alreadyLoaded = FindSpooferDriverBase();
+                } else {
+                    DWORD e = GetLastError();
+                    if (e == ERROR_SERVICE_ALREADY_RUNNING) {
+                        LogOk(L"[Carbon] Driver already running");
+                        CloseServiceHandle(svc); CloseServiceHandle(scm);
+                        alreadyLoaded = FindSpooferDriverBase();
+                    } else {
+                        LogInfo(L"[Carbon] Runtime start failed (err=%lu) — normal with Secure Boot", e);
+                        LogInfo(L"[Carbon] Driver akan aktif setelah REBOOT");
+                        CloseServiceHandle(svc); CloseServiceHandle(scm);
+                        return 2;
+                    }
+                }
+            } else {
+                CloseServiceHandle(scm);
+            }
+        }
+        if (!alreadyLoaded) {
+            LogInfo(L"[Carbon] Driver installed tapi belum loaded — REBOOT dulu");
+            return 2;
+        }
+    }
+
+    /* Phase 2: Driver is loaded → patch auth via BYOVD */
+    LogInfo(L"[Carbon] Phase 2: Driver loaded @ %llX — patching auth...", (ULONG64)g_SpooferBase);
+
     LogInfo(L"[Carbon] Loading BYOVD driver for memory access...");
     struct {
         LPCWSTR fileName; LPCWSTR svcName; LPCWSTR devName;
@@ -3183,82 +3236,38 @@ static BOOL LoadSpooferDriver(LPCWSTR driverPath)
     }
     if (!byovdLoaded) {
         LogFail(L"[Carbon] No BYOVD driver available");
-        return FALSE;
+        return 0;
     }
     LogOk(L"[Carbon] BYOVD ready: %s", byovdLabel);
 
-    /* Step 2: Install spoofer driver as boot-start (permanent, survives reboot) */
-    LogInfo(L"[Carbon] Installing spoofer driver (signed, boot-start, Secure Boot OK)...");
-    {
-        WCHAR sysDir[MAX_PATH];
-        GetSystemDirectoryW(sysDir, MAX_PATH);
-        WCHAR destPath[MAX_PATH];
-        swprintf_s(destPath, MAX_PATH, L"%s\\drivers\\hwidsvc.sys", sysDir);
-        if (!CopyFileW(driverPath, destPath, FALSE)) {
-            LogFail(L"[Carbon] Copy driver to System32 failed (err=%lu)", GetLastError());
-            UnloadVulnDriver();
-            return FALSE;
-        }
-        if (!SvcCreateBootDriver(destPath, L"hwidsvc")) {
-            LogFail(L"[Carbon] Boot driver registration failed");
-            UnloadVulnDriver();
-            return FALSE;
-        }
-        LogOk(L"[Carbon] Driver registered as boot-start (permanent)");
-
-        SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
-        if (scm) {
-            SC_HANDLE svc = OpenServiceW(scm, L"hwidsvc", SERVICE_START);
-            if (svc) {
-                if (!StartServiceW(svc, 0, NULL)) {
-                    DWORD e = GetLastError();
-                    if (e != ERROR_SERVICE_ALREADY_RUNNING)
-                        LogInfo(L"[Carbon] Driver start deferred — will activate on reboot (err=%lu)", e);
-                }
-                CloseServiceHandle(svc);
-            }
-            CloseServiceHandle(scm);
-        }
-    }
-
-    /* Step 3: Find driver in kernel memory */
-    if (!FindSpooferDriverBase()) {
-        LogFail(L"[Carbon] Spoofer driver not found in kernel modules");
-        UnloadVulnDriver();
-        return FALSE;
-    }
-
-    /* Step 4: Setup page table walk for physical memory patching */
     FindModuleBases();
     if (!g_NtBase) {
         LogFail(L"[Carbon] ntoskrnl base not found");
         UnloadVulnDriver();
-        return FALSE;
+        return 0;
     }
 
     g_DTB = FindDTB();
     if (!g_DTB) {
-        LogFail(L"[Carbon] DTB not found — cannot translate VA to PA");
+        LogFail(L"[Carbon] DTB not found");
         UnloadVulnDriver();
         g_NtBase = 0; g_NtSize = 0;
-        return FALSE;
+        return 0;
     }
 
-    /* Step 5: Patch 4 auth checks (JE→JMP) via physical memory write */
     LogInfo(L"[Carbon] Patching auth checks (DTB=%llX)...", (ULONG64)g_DTB);
     BOOL authOk = PatchDriverAuth();
 
-    /* Cleanup BYOVD (spoofer driver stays loaded for kernel hooks) */
     UnloadVulnDriver();
     g_DTB = 0; g_NtBase = 0; g_NtSize = 0; g_CiBase = 0; g_CiSize = 0;
 
     if (!authOk) {
-        LogFail(L"[Carbon] Auth patch failed — driver may not spoof");
-        return FALSE;
+        LogFail(L"[Carbon] Auth patch failed");
+        return 0;
     }
 
-    LogOk(L"[Carbon] Driver loaded + auth bypassed! (Secure Boot ON, no DSE)");
-    return TRUE;
+    LogOk(L"[Carbon] Auth bypassed! Driver active.");
+    return 1;
 }
 
 static void UnloadSpooferDriver(void)
@@ -3286,28 +3295,34 @@ static DWORD WINAPI ThreadTpmSpoof(LPVOID lpParam)
         LogFail(L"CRASH at [1/4] Config (0x%08X)", GetExceptionCode()); return 1; }
     LogOk(L"[1/4] Config ready");
 
-    /* Step 2: Extract + load spoofer driver (Carbon style) */
+    /* Step 2: Load spoofer driver (Carbon 2-phase) */
     LogInfo(L"[2/4] Loading spoofer driver...");
+    int driverResult = 0;
     __try {
     WCHAR tmpDir[MAX_PATH];
     GetTempDriverDir(tmpDir, MAX_PATH);
     WCHAR spooferPath[MAX_PATH];
     swprintf_s(spooferPath, MAX_PATH, L"%shwid_spoofer.sys", tmpDir);
 
-    BOOL driverOk = FALSE;
     if (ExtractResource(IDR_SPOOFER_SYS, spooferPath)) {
-        driverOk = LoadSpooferDriver(spooferPath);
+        driverResult = LoadSpooferDriver(spooferPath);
         DeleteFileW(spooferPath);
     } else {
         LogFail(L"[2/4] Driver extraction failed");
     }
     RemoveDirectoryW(tmpDir);
-
-    if (!driverOk) {
-        LogFail(L"[2/4] Driver load failed — continuing with registry-only spoof");
-    }
     } __except(EXCEPTION_EXECUTE_HANDLER) {
         LogFail(L"CRASH at [2/4] driver load (0x%08X)", GetExceptionCode()); }
+
+    if (driverResult == 2) {
+        LogOk(L"[2/4] Driver installed (boot-start). REBOOT untuk aktivasi!");
+        LogInfo(L"Setelah reboot, jalankan app lagi untuk patch auth.");
+        /* Still do registry spoof + cleanup so reboot has fresh IDs */
+    } else if (driverResult == 1) {
+        LogOk(L"[2/4] Driver loaded + auth patched!");
+    } else if (driverResult == 0) {
+        LogFail(L"[2/4] Driver load failed — registry-only spoof");
+    }
 
     /* Step 3: Registry spoof (only keys driver doesn't hook) */
     LogInfo(L"[3/4] Registry spoof (driver-independent keys)...");
@@ -3333,7 +3348,14 @@ static DWORD WINAPI ThreadTpmSpoof(LPVOID lpParam)
     WaitForSingleObject(pi.hProcess,5000); CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
     } __except(EXCEPTION_EXECUTE_HANDLER) { /* ignore */ }
 
-    LogOk(L"Spoof complete! Driver active (kernel hooks + TPM + SMBIOS + Disk + GPU)");
+    if (driverResult == 2) {
+        LogOk(L"Phase 1 selesai! Registry spoofed. REBOOT SEKARANG.");
+        LogInfo(L"Setelah reboot → jalankan app lagi → driver otomatis aktif → patch auth.");
+    } else if (driverResult == 1) {
+        LogOk(L"Spoof complete! Driver active (SMBIOS + Disk + NIC + GPU + TPM)");
+    } else {
+        LogOk(L"Registry-only spoof done (driver tidak aktif)");
+    }
     g_MoboLocked = TRUE;
     InvalidateRect(g_hWnd, NULL, FALSE);
     return 0;
@@ -3353,29 +3375,34 @@ static DWORD WINAPI ThreadPermanentSpoof(LPVOID lpParam)
     } __except(EXCEPTION_EXECUTE_HANDLER) {
         LogFail(L"CRASH at [1/5] Config (0x%08X)", GetExceptionCode()); return 1; }
 
-    /* Step 2: Load spoofer driver (Carbon style) */
+    /* Step 2: Load spoofer driver (Carbon 2-phase) */
     LogInfo(L"[2/5] Loading spoofer driver...");
+    int driverResult = 0;
     __try {
     WCHAR tmpDir[MAX_PATH];
     GetTempDriverDir(tmpDir, MAX_PATH);
     WCHAR spooferPath[MAX_PATH];
     swprintf_s(spooferPath, MAX_PATH, L"%shwid_spoofer.sys", tmpDir);
 
-    BOOL driverOk = FALSE;
     HRSRC hTest = FindResourceW(g_hInst, MAKEINTRESOURCE(IDR_SPOOFER_SYS), RT_RCDATA);
     if (hTest) {
         DeleteFileW(spooferPath);
         if (ExtractResource(IDR_SPOOFER_SYS, spooferPath)) {
-            driverOk = LoadSpooferDriver(spooferPath);
+            driverResult = LoadSpooferDriver(spooferPath);
             DeleteFileW(spooferPath);
         }
     }
     RemoveDirectoryW(tmpDir);
-
-    if (!driverOk)
-        LogFail(L"[2/5] Driver load failed — continuing with registry-only spoof");
     } __except(EXCEPTION_EXECUTE_HANDLER) {
         LogFail(L"CRASH at [2/5] driver load (0x%08X)", GetExceptionCode()); }
+
+    if (driverResult == 2) {
+        LogOk(L"[2/5] Driver installed (boot-start). REBOOT untuk aktivasi!");
+    } else if (driverResult == 1) {
+        LogOk(L"[2/5] Driver loaded + auth patched!");
+    } else {
+        LogFail(L"[2/5] Driver load failed — registry-only spoof");
+    }
 
     /* Step 3: Registry spoof (only keys driver doesn't hook) */
     LogInfo(L"[3/5] Registry spoof (driver-independent keys)...");
@@ -3402,8 +3429,15 @@ static DWORD WINAPI ThreadPermanentSpoof(LPVOID lpParam)
     } __except(EXCEPTION_EXECUTE_HANDLER) { /* ignore */ }
 
     /* Step 5: Done */
-    LogOk(L"[5/5] Full Spoof complete! Driver handles: SMBIOS, Disk, NIC, GPU, TPM, SecureBoot");
-    LogInfo(L"Driver stays active until reboot. Run app lagi sebelum main game.");
+    if (driverResult == 2) {
+        LogOk(L"[5/5] Phase 1 selesai! REBOOT → jalankan app lagi → auto patch auth");
+        LogInfo(L"Setelah reboot, driver akan loaded otomatis (boot-start permanent).");
+    } else if (driverResult == 1) {
+        LogOk(L"[5/5] Full Spoof complete! Driver: SMBIOS, Disk, NIC, GPU, TPM, SecureBoot");
+        LogInfo(L"Driver permanent (boot-start). Tiap reboot jalankan app lagi untuk patch auth.");
+    } else {
+        LogOk(L"[5/5] Registry-only spoof done (driver tidak aktif)");
+    }
     g_MoboLocked = TRUE;
     InvalidateRect(g_hWnd, NULL, FALSE);
     return 0;
